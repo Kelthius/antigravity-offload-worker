@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Offload Monitor</title>
+    <!-- INLINE_STYLE -->
+  </head>
+  <body>
+    <div id="root" class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span id="status-dot" class="dot dot--idle" aria-hidden="true"></span>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1>Offload Monitor</h1>
+              <span id="status-badge" class="badge badge--idle">IDLE</span>
+            </div>
+            <div id="model-subtitle" class="subtitle">Connecting to offload-worker…</div>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btn-live" class="btn btn--active" type="button" title="Toggle live 1.5s polling">Live</button>
+          <button id="btn-settings" class="btn" type="button" title="Settings & Self-Test">Settings</button>
+        </div>
+      </header>
+
+      <section id="key-warning" class="card warn-card hidden">
+        <div class="warn-row">
+          <div>
+            <div class="warn-title">Setup needed for active preset</div>
+            <div class="warn-body">Add an API key (stored locally outside the repo) or switch to Ollama.</div>
+          </div>
+          <button id="btn-open-wizard-warn" class="btn btn--primary" type="button">Setup Wizard</button>
+        </div>
+      </section>
+
+      <section id="wizard-card" class="card wizard-card hidden" aria-label="In-app setup wizard">
+        <div class="section-head">
+          <div class="bench-head-left">
+            <span class="section-title">Setup Wizard</span>
+            <span id="wiz-step-badge" class="badge badge--current">STEP 1 / 3</span>
+          </div>
+          <button id="btn-close-wizard" class="icon-btn" type="button" title="Close wizard">×</button>
+        </div>
+
+        <div id="wiz-step-1" class="wiz-pane">
+          <div class="wiz-prompt">Choose your worker model provider:</div>
+          <div class="wiz-providers">
+            <button class="wiz-option wiz-option--active" data-wiz-preset="meta" type="button">
+              <div class="wiz-opt-title">Meta Model API <span class="pct-pill">~150 RPM</span></div>
+              <div class="wiz-opt-sub">Muse Ember 1.1 · 1M context · requires Meta billing setup</div>
+            </button>
+            <button class="wiz-option" data-wiz-preset="openrouter" type="button">
+              <div class="wiz-opt-title">OpenRouter <span class="pct-pill">No card</span></div>
+              <div class="wiz-opt-sub">meta/muse-ember-1.1:free (~50 req/day) or any OpenRouter model</div>
+            </button>
+            <button class="wiz-option" data-wiz-preset="ollama" type="button">
+              <div class="wiz-opt-title">Local Ollama <span class="pct-pill">Offline</span></div>
+              <div class="wiz-opt-sub">100% private on your machine · no API key needed</div>
+            </button>
+          </div>
+          <div class="wiz-footer">
+            <span class="muted mono">Keys are saved locally to plugin_data (never sent to chat/LLM)</span>
+            <button id="btn-wiz-next-1" class="btn btn--primary" type="button">Continue →</button>
+          </div>
+        </div>
+
+        <div id="wiz-step-2" class="wiz-pane hidden">
+          <div id="wiz-step2-title" class="wiz-prompt">Connect your API key:</div>
+          <div id="wiz-portal-row" class="wiz-portal-row">
+            <span id="wiz-portal-hint" class="muted">Create a key at dev.meta.ai → API Keys</span>
+            <button id="btn-wiz-portal" class="btn btn--subtle" type="button">Open Portal ↗</button>
+          </div>
+          <div class="settings-grid">
+            <label id="wiz-key-field" class="field field--wide">
+              <span>API Key (write-only, masked)</span>
+              <input id="wiz-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your API key (leave blank to test existing saved key)" />
+            </label>
+            <label class="field field--wide">
+              <span>Model ID</span>
+              <input id="wiz-model" type="text" placeholder="muse-ember-1.1" />
+            </label>
+          </div>
+          <div id="wiz-test-feedback" class="wiz-feedback hidden"></div>
+          <div class="wiz-footer">
+            <button id="btn-wiz-back-2" class="btn" type="button">← Back</button>
+            <button id="btn-wiz-connect" class="btn btn--primary" type="button">Save & Test Connection</button>
+          </div>
+        </div>
+
+        <div id="wiz-step-3" class="wiz-pane hidden">
+          <div id="wiz-done-title" class="wiz-success">Connected and ready!</div>
+          <div id="wiz-done-sub" class="muted">Your worker is live and will automatically offload heavy reads, logs, and reviews.</div>
+          <div class="wiz-footer">
+            <button id="btn-wiz-selftest" class="btn" type="button">Run 13s Self-Test</button>
+            <button id="btn-wiz-finish" class="btn btn--primary" type="button">Finish →</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="active-section" class="card active-card hidden" aria-live="polite">
+        <div class="active-shimmer" aria-hidden="true"></div>
+        <div class="section-head">
+          <span class="section-title active-heading">Worker Active</span>
+          <span id="active-count" class="pill">1 running</span>
+        </div>
+        <div id="active-list" class="active-list"></div>
+      </section>
+
+      <section id="settings-drawer" class="card settings-card hidden">
+        <div class="section-head">
+          <span class="section-title">Settings & Diagnostics</span>
+          <button id="btn-close-settings" class="icon-btn" type="button" title="Close settings">×</button>
+        </div>
+        <div class="settings-grid">
+          <label class="field">
+            <span>Preset</span>
+            <select id="set-preset">
+              <option value="meta">Meta Model API (Muse Ember 1.1)</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="ollama">Local Ollama</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Reasoning Effort</span>
+            <select id="set-effort">
+              <option value="auto">auto (low read / med review)</option>
+              <option value="">model default</option>
+              <option value="minimal">minimal (fastest)</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+          <label class="field field--wide">
+            <span>Model ID</span>
+            <input id="set-model" type="text" placeholder="muse-ember-1.1" />
+          </label>
+          <label class="field">
+            <span>Max Parallel</span>
+            <input id="set-concurrency" type="number" min="1" max="8" value="4" />
+          </label>
+          <div class="field">
+            <span>Key Status</span>
+            <div id="settings-status" class="status-field mono muted">—</div>
+          </div>
+        </div>
+        <div class="settings-actions">
+          <div class="settings-actions-left">
+            <button id="btn-save-settings" class="btn btn--primary" type="button">Save</button>
+            <button id="btn-open-wizard" class="btn" type="button" title="Open guided 3-step provider & key setup">Setup Wizard</button>
+            <button id="btn-bench" class="btn" type="button" title="Run 4-gate safety, citation, and bug-recall benchmark">Run Self-Test</button>
+          </div>
+          <button id="btn-reset" class="btn btn--danger" type="button" title="Clear local metrics.jsonl">Reset Metrics</button>
+        </div>
+        <div id="bench-mini-status" class="bench-mini muted hidden"></div>
+      </section>
+
+      <section id="bench-card" class="card bench-card hidden">
+        <div class="section-head">
+          <div class="bench-head-left">
+            <span class="section-title">Self-Test Scorecard</span>
+            <span id="bench-verdict" class="badge badge--idle">RUNNING…</span>
+          </div>
+          <div class="bench-head-right">
+            <button id="btn-bench-rerun" class="btn btn--subtle" type="button">Re-run</button>
+            <button id="btn-bench-close" class="icon-btn" type="button" title="Hide scorecard">×</button>
+          </div>
+        </div>
+        <div id="bench-body" class="bench-body">Running 4 gates…</div>
+      </section>
+
+      <nav class="scope-bar" aria-label="View scope">
+        <div class="scope-left">
+          <div class="tabs" role="tablist">
+            <button class="tab tab--active" data-view="session" role="tab" type="button">This Session</button>
+            <button class="tab" data-view="sessions" role="tab" type="button">Sessions</button>
+            <button class="tab" data-view="all" role="tab" type="button">All Time</button>
+          </div>
+          <button id="btn-new-session" class="btn btn--subtle" type="button" title="Start a clean new session">+ New</button>
+        </div>
+        <div id="project-pills" class="project-pills"></div>
+      </nav>
+
+      <div id="overview-container" class="stack">
+        <section class="card hero-card">
+          <div class="hero-top">
+            <div class="hero-primary">
+              <div class="hero-kicker" id="hero-kicker">This session</div>
+              <div class="hero-big-row">
+                <span id="hero-saved-tok" class="hero-big">0</span>
+                <span class="hero-unit">tokens saved</span>
+                <span id="hero-pct-pill" class="pct-pill">0%</span>
+              </div>
+            </div>
+            <div class="hero-money">
+              <div id="hero-saved-usd" class="money-big">$0.00</div>
+              <div id="hero-money-sub" class="money-sub">vs Flagship/Opus</div>
+            </div>
+          </div>
+
+          <div class="ratio-track" role="img" aria-label="Offloaded versus returned token ratio">
+            <div id="ratio-saved" class="ratio-saved" style="width: 0%"></div>
+            <div id="ratio-returned" class="ratio-returned" style="width: 0%"></div>
+          </div>
+
+          <div class="hero-stats-row">
+            <span id="stat-flow" class="mono muted">0 → 0 tok</span>
+            <span id="stat-citations" class="mono muted">cite: —</span>
+            <span id="stat-cost" class="mono muted">worker: $0.00</span>
+          </div>
+
+          <div class="tier-row">
+            <span class="tier-label muted">Compare vs:</span>
+            <div class="tier-pills" role="group" aria-label="Primary model cost baseline">
+              <button class="tier-pill" data-tier="hydrogen" type="button">Hydrogen $1.50</button>
+              <button class="tier-pill" data-tier="pro_sonnet" type="button">Pro/Sonnet $2</button>
+              <button class="tier-pill tier-pill--active" data-tier="flagship_opus" type="button">Flagship/Opus $4</button>
+            </div>
+            <button id="btn-toggle-breakdown" class="link-btn" type="button">Details ▾</button>
+          </div>
+
+          <div id="cost-breakdown" class="breakdown hidden">
+            <div id="savings-table" class="savings-table"></div>
+            <div class="savings-note muted">
+              Conservative 1x uncached input baseline; multi-turn chats re-read context across turns, so real savings are higher.
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head section-head--tight">
+            <span class="section-title">Call Activity</span>
+            <div class="head-right">
+              <span id="recent-meta" class="mono muted"></span>
+              <button id="btn-toggle-tools" class="link-btn" type="button">By Tool ▾</button>
+            </div>
+          </div>
+          <div id="tools-drawer" class="tools-drawer hidden">
+            <div id="tool-bars" class="tool-bars"></div>
+          </div>
+          <div id="recent-list" class="recent-list">
+            <div class="empty">Waiting for worker calls…</div>
+          </div>
+        </section>
+      </div>
+
+      <section id="sessions-container" class="stack hidden">
+        <div id="sessions-summary" class="sessions-summary muted"></div>
+        <div id="sessions-list" class="sessions-list">
+          <div class="card empty">No sessions recorded yet.</div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <div class="footer-left">
+          <span id="limits-inline" class="mono muted">Today: 0 req</span>
+          <span id="limit-alert" class="alert-chip mono hidden"></span>
+        </div>
+        <button id="btn-sync-footer" class="sync-btn mono muted" type="button" title="Click to refresh now">Syncing…</button>
+      </footer>
+      <div id="error-banner" class="error-text hidden"></div>
+    </div>
+    <!-- INLINE_SCRIPT -->
+  </body>
+</html>

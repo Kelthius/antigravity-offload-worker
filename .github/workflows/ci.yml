@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  runtime-tests:
+    name: Zero-Dep Runtime (${{ matrix.os }} / Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node-version: 20
+          - os: ubuntu-latest
+            node-version: 24
+          - os: windows-latest
+            node-version: 24
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify pre-bundled Offload Monitor UI exists
+        shell: bash
+        run: test -s dist/monitor.html
+
+      - name: Run offline unit & MCP protocol suite (zero npm install)
+        run: npm test
+
+      - name: Verify repository secret hygiene
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const forbiddenFiles = ["config.json", "offload-worker.config.json", "metrics.jsonl", "active.json", "session.json", ".env"];
+            for (const f of forbiddenFiles) {
+              if (fs.existsSync(f)) {
+                console.error("Forbidden runtime/secret file committed:", f);
+                process.exit(1);
+              }
+            }
+            const secretRegex = /LLM_[A-Za-z0-9_-]{24,}|sk-or-v1-[A-Za-z0-9]{24,}|sk-ant-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/;
+            const ignoreDirs = new Set([".git", "node_modules", "dist", "assets"]);
+            const allowFixtures = new Set(["scripts/benchmark.mjs", "scripts/smoke-test.mjs"]);
+            const safeDummyTokens = /LLM_1234567890abcdefghijklmno|AKIA1234567890ABCDEF/g;
+            let hits = 0;
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (ignoreDirs.has(ent.name)) continue;
+                const full = path.join(dir, ent.name);
+                const rel = full.split(path.sep).join("/");
+                if (ent.isDirectory()) { walk(full); continue; }
+                if (allowFixtures.has(rel)) continue;
+                const text = fs.readFileSync(full, "utf8").replace(safeDummyTokens, "");
+                if (secretRegex.test(text)) {
+                  console.error("Potential secret detected in:", rel);
+                  hits++;
+                }
+              }
+            }
+            walk(".");
+            if (hits > 0) process.exit(1);
+            console.log("Secret hygiene check passed (0 hits).");
+          '
+
+  ui-bundle:
+    name: Monitor UI Bundle Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build:ui
+      - run: npm test
