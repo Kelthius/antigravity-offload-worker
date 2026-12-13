@@ -7,19 +7,29 @@ import {
 const POLL_INTERVAL_MS = 1500;
 const TIMER_TICK_MS = 250;
 
-const REF_MODELS = [
-  { id: "hydrogen", label: "Flash / Hydrogen", short: "Hydrogen", inputPerMillion: 1.5 },
-  { id: "pro_sonnet", label: "Pro / Sonnet", short: "Pro/Sonnet", inputPerMillion: 2.0 },
-  { id: "flagship_opus", label: "Flagship / Opus", short: "Flagship/Opus", inputPerMillion: 4.0 },
-];
+const EMPTY_TOTALS = {
+  totalCalls: 0,
+  totalApiCalls: 0,
+  errorCount: 0,
+  redactionsTotal: 0,
+  totalRawTokens: 0,
+  totalReturnedTokens: 0,
+  totalCompletionTokens: 0,
+  tokensSaved: 0,
+  netCompressionPct: 0,
+  avgLatencyMs: 0,
+  citationsVerified: 0,
+  citationsTotal: 0,
+  citationAccuracyPct: null,
+  estimatedCostUsd: 0,
+  postPromoEstimateUsd: null,
+};
 
 let latestState = null;
 let serverTimeOffsetMs = 0;
 let livePolling = true;
 let activeView = "session"; // "session" | "sessions" | "all"
 let selectedProject = "ALL";
-let selectedTier = "flagship_opus";
-let breakdownOpen = false;
 let toolsOpen = false;
 let expandedSessions = new Set();
 let expandedCalls = new Set();
@@ -30,7 +40,6 @@ let wizardDismissed = false;
 let wizardStep = 1;
 let wizardPreset = "meta";
 let benchRunning = false;
-let lastBenchResult = null;
 let lastSeenCallKey = "";
 let freshCallKey = "";
 let lastRenderSignature = "";
@@ -131,107 +140,12 @@ function renderActiveTimers() {
   }
 }
 
-function computeClientSavings(totalRaw, totalRet, workerCost, postPromoWorker) {
-  return REF_MODELS.map((m) => {
-    const withoutUsd = (totalRaw / 1_000_000) * m.inputPerMillion;
-    const primaryAfterUsd = (totalRet / 1_000_000) * m.inputPerMillion;
-    const withNowUsd = primaryAfterUsd + workerCost;
-    const withPostUsd = primaryAfterUsd + postPromoWorker;
-    return {
-      id: m.id,
-      label: m.label,
-      short: m.short,
-      inputPerMillion: m.inputPerMillion,
-      withoutOffloaderUsd: Number(withoutUsd.toFixed(4)),
-      withOffloaderUsd: Number(withNowUsd.toFixed(4)),
-      netSavedUsd: Number(Math.max(0, withoutUsd - withNowUsd).toFixed(4)),
-      netSavedPostPromoUsd: Number(Math.max(0, withoutUsd - withPostUsd).toFixed(4)),
-    };
-  });
-}
-
-function aggregateClientRows(rows) {
-  let totalRaw = 0;
-  let totalRet = 0;
-  let totalComp = 0;
-  let totalLat = 0;
-  let citeTotal = 0;
-  let citeVer = 0;
-  let cost = 0;
-  let errorCount = 0;
-  let redactionsTotal = 0;
-  const byToolMap = new Map();
-  const modelsMap = new Map();
-
-  for (const r of rows) {
-    const isErr = r.status === "error";
-    if (isErr) errorCount += 1;
-    redactionsTotal += Number(r.redactionsCount || 0);
-    const raw = isErr ? 0 : Number(r.rawTokensOffloaded || 0);
-    const ret = isErr ? 0 : Number(r.returnedTokens || 0);
-    const comp = isErr ? 0 : Number(r.completionTokens || 0);
-    const lat = Number(r.latencyMs || 0);
-    totalRaw += raw;
-    totalRet += ret;
-    totalComp += comp;
-    totalLat += lat;
-    citeTotal += Number(r.citationsTotal || 0);
-    citeVer += Number(r.citationsVerified || 0);
-    cost += Number(r.estimatedCostUsd || 0);
-    const m = r.modelReturned || r.modelRequested || "unknown";
-    if (!isErr) modelsMap.set(m, (modelsMap.get(m) || 0) + 1);
-    const t = r.tool || "unknown";
-    const cur = byToolMap.get(t) || { tool: t, calls: 0, errors: 0, rawTokens: 0, returnedTokens: 0, totalLat: 0 };
-    cur.calls += 1;
-    if (isErr) cur.errors += 1;
-    cur.rawTokens += raw;
-    cur.returnedTokens += ret;
-    cur.totalLat += lat;
-    byToolMap.set(t, cur);
-  }
-
-  const byTool = [...byToolMap.values()]
-    .map((x) => ({
-      tool: x.tool,
-      calls: x.calls,
-      errors: x.errors,
-      rawTokens: x.rawTokens,
-      returnedTokens: x.returnedTokens,
-      avgLatencyMs: x.calls ? Math.round(x.totalLat / x.calls) : 0,
-      compressionPct: x.rawTokens > 0 ? Number(Math.max(0, (1 - x.returnedTokens / x.rawTokens) * 100).toFixed(1)) : 0,
-    }))
-    .sort((a, b) => b.rawTokens - a.rawTokens);
-
-  const postPromoEstimateUsd = Number(((totalRaw / 1_000_000) * 0.07 + (totalComp / 1_000_000) * 0.35).toFixed(4));
-  return {
-    totals: {
-      totalCalls: rows.length,
-      errorCount,
-      redactionsTotal,
-      totalRawTokens: totalRaw,
-      totalReturnedTokens: totalRet,
-      totalCompletionTokens: totalComp,
-      tokensSaved: Math.max(0, totalRaw - totalRet),
-      netCompressionPct: totalRaw > 0 ? Number(Math.max(0, (1 - totalRet / totalRaw) * 100).toFixed(1)) : 0,
-      avgLatencyMs: rows.length ? Math.round(totalLat / rows.length) : 0,
-      citationsVerified: citeVer,
-      citationsTotal: citeTotal,
-      citationAccuracyPct: citeTotal > 0 ? Number(((citeVer / citeTotal) * 100).toFixed(1)) : null,
-      estimatedCostUsd: Number(cost.toFixed(6)),
-      postPromoEstimateUsd,
-      savingsComparisons: computeClientSavings(totalRaw, totalRet, cost, postPromoEstimateUsd),
-      models: Object.fromEntries(modelsMap),
-    },
-    byTool,
-  };
-}
-
 function callKey(r) {
   return `${r.timestamp || ""}|${r.tool || ""}|${r.latencyMs || 0}|${r.rawTokensOffloaded || 0}|${r.targetSummary || ""}`;
 }
 
 function buildCallItemNode(r) {
-  const isErr = r.status === "error";
+  const isErr = r.status === "error" || r.status === "partial";
   const key = callKey(r);
   const isOpen = expandedCalls.has(key);
 
@@ -248,14 +162,14 @@ function buildCallItemNode(r) {
   });
 
   const tag = document.createElement("span");
-  tag.className = tagClass(r.tool, isErr);
+  tag.className = tagClass(r.tool, r.status === "error");
   tag.textContent = shortToolName(r.tool);
 
   const mid = document.createElement("div");
   mid.className = "call-mid";
   const tokLine = document.createElement("div");
   tokLine.className = "call-tokens";
-  if (isErr) {
+  if (r.status === "error") {
     tokLine.textContent = r.errorMessage || "Worker call failed";
     tokLine.title = tokLine.textContent;
   } else {
@@ -267,6 +181,7 @@ function buildCallItemNode(r) {
   const subParts = [fmtTime(r.timestamp)];
   if (r.project && r.project !== "earlier") subParts.push(r.project);
   if (r.filesCount) subParts.push(`${r.filesCount}f`);
+  if (r.apiCalls > 1) subParts.push(`${r.apiCalls} req`);
   if (r.citationsTotal > 0) subParts.push(`cite ${r.citationsVerified}/${r.citationsTotal}`);
   if (r.redactionsCount > 0) subParts.push(`redacted:${r.redactionsCount}`);
   const subLine = document.createElement("div");
@@ -278,9 +193,12 @@ function buildCallItemNode(r) {
   const right = document.createElement("div");
   right.className = "call-right";
   const topDiv = document.createElement("div");
-  if (isErr) {
+  if (r.status === "error") {
     topDiv.className = "err-label";
     topDiv.textContent = "ERR";
+  } else if (r.status === "partial") {
+    topDiv.className = "err-label";
+    topDiv.textContent = "PARTIAL";
   } else {
     const raw = Number(r.rawTokensOffloaded || 0);
     const ret = Number(r.returnedTokens || 0);
@@ -320,23 +238,26 @@ function buildCallItemNode(r) {
       "Model / Effort",
       `${r.modelReturned || r.modelRequested || "—"} (${r.effortUsed || "default"})`
     );
-    if (isErr) {
-      addLine("Error", r.errorMessage || "Unknown error");
-    } else {
-      const tierRef = REF_MODELS.find((m) => m.id === selectedTier) || REF_MODELS[2];
-      const savedOne =
-        (Math.max(0, Number(r.rawTokensOffloaded || 0) - Number(r.returnedTokens || 0)) / 1_000_000) *
-        tierRef.inputPerMillion;
+    if (r.errorMessage) {
+      addLine("Error", r.errorMessage);
+    }
+    if (r.status !== "error") {
       addLine(
         "Tokens",
         `in ${fmtTokens(r.rawTokensOffloaded)} · out/think ${fmtTokens(r.completionTokens)} · returned ${fmtTokens(r.returnedTokens)}`
       );
-      addLine(`Est. saved (${tierRef.short})`, fmtUsd(savedOne));
+      if (r.apiCalls > 1) addLine("Worker API Requests", String(r.apiCalls));
+      addLine("Worker Spend", fmtUsd(r.estimatedCostUsd));
     }
     wrap.append(detail);
   }
 
   return wrap;
+}
+
+function keyStatusLabel(presetName, configured) {
+  if (presetName === "ollama") return "local · no key needed";
+  return configured ? "key saved locally" : "missing key";
 }
 
 function populateSettingsForm(cfg) {
@@ -345,10 +266,11 @@ function populateSettingsForm(cfg) {
   if (presetEl.querySelector(`option[value="${cfg.activePreset}"]`)) {
     presetEl.value = cfg.activePreset;
   }
+  el("set-base-url").value = cfg.baseUrl || "";
   el("set-model").value = cfg.model || "";
   el("set-effort").value = cfg.reasoningEffort ?? "auto";
   el("set-concurrency").value = String(cfg.maxConcurrency || 4);
-  el("settings-status").textContent = cfg.apiKeyConfigured ? "key saved locally" : "missing key";
+  el("settings-status").textContent = keyStatusLabel(cfg.activePreset, cfg.apiKeyConfigured);
 }
 
 function renderFooterLimits(rateUsage, totals) {
@@ -402,12 +324,11 @@ function renderBenchmarkCard(result, errMsg) {
     verdictEl.textContent = "RUNNING…";
     const div = document.createElement("div");
     div.className = "muted";
-    div.textContent = "Running 4 gates (safety + redaction, compression/citations, 3 planted bugs, clean control)…";
+    div.textContent = "Running 4 gates (safety + 7-pattern redaction, compression/citations, blind planted bugs, clean control)…";
     body.append(div);
     return;
   }
 
-  lastBenchResult = result;
   verdictEl.className =
     result.verdict === "TRUSTED"
       ? "badge badge--current"
@@ -418,10 +339,10 @@ function renderBenchmarkCard(result, errMsg) {
 
   const rows = [
     ["Model", `${result.modelVerified} (${result.effortSetting})`],
-    ["Safety & Redaction", result.safetyOk ? "PASS" : "FAIL"],
+    ["Safety & Redaction", result.safetyOk ? `PASS (${result.secretsTested || 7} secret types)` : "FAIL"],
     ["Compression", `${fmtTokens(result.rawTokens)} → ${fmtTokens(result.returnedTokens)} (${result.compressionPct}%)`],
     ["Citations", `${result.citationsVerified}/${result.citationsTotal} (${result.citationAccuracyPct}%)`],
-    ["Planted Bugs", `${result.bugsCaught}/${result.bugsTotal} caught`],
+    ["Blind Planted Bugs", `${result.bugsCaught}/${result.bugsTotal} caught`],
     ["Clean Control", result.cleanPassed ? "PASS (0 HIGH/MED)" : `${result.highAlarms} HIGH / ${result.medAlarms} MED`],
     ["Avg Latency", fmtSec(result.avgLatencyMs)],
   ];
@@ -438,7 +359,6 @@ function renderBenchmarkCard(result, errMsg) {
     body.append(r);
   }
 
-  // Update subtle summary inside Settings so user can close the big card and still recall result
   const mini = el("bench-mini-status");
   mini.classList.remove("hidden");
   mini.replaceChildren();
@@ -461,8 +381,6 @@ function computeRenderSignature(state) {
   return JSON.stringify([
     activeView,
     selectedProject,
-    selectedTier,
-    breakdownOpen,
     toolsOpen,
     wizardOpen,
     freshCallKey,
@@ -473,6 +391,7 @@ function computeRenderSignature(state) {
     (state.projects || []).join(","),
     (state.sessions || []).length,
     t.totalCalls || 0,
+    t.totalApiCalls || 0,
     t.totalRawTokens || 0,
     t.errorCount || 0,
     t.redactionsTotal || 0,
@@ -491,6 +410,44 @@ function computeRenderSignature(state) {
   ]);
 }
 
+function resolveOverviewScope(state) {
+  if (activeView === "session") {
+    const cur = state.currentSession || null;
+    const baseLabel = `This session · ${state.currentSessionLabel || cur?.project || "active"}`;
+    if (selectedProject === "ALL") {
+      return {
+        scopeLabel: baseLabel,
+        totals: cur?.totals || EMPTY_TOTALS,
+        byTool: cur?.byTool || [],
+        rows: cur?.recent || [],
+      };
+    }
+    const projBucket = cur?.byProject?.[selectedProject];
+    return {
+      scopeLabel: `${baseLabel} · ${selectedProject}`,
+      totals: projBucket?.totals || EMPTY_TOTALS,
+      byTool: projBucket?.byTool || [],
+      rows: projBucket?.recent || [],
+    };
+  }
+
+  if (selectedProject === "ALL") {
+    return {
+      scopeLabel: "All time",
+      totals: state.totals || EMPTY_TOTALS,
+      byTool: state.byTool || [],
+      rows: Array.isArray(state.recent) ? state.recent : [],
+    };
+  }
+  const projBucket = state.byProject?.[selectedProject];
+  return {
+    scopeLabel: `All time · ${selectedProject}`,
+    totals: projBucket?.totals || EMPTY_TOTALS,
+    byTool: projBucket?.byTool || [],
+    rows: projBucket?.recent || [],
+  };
+}
+
 function renderState(state, force = false) {
   if (!state || typeof state !== "object") return;
   latestState = state;
@@ -498,7 +455,6 @@ function renderState(state, force = false) {
     serverTimeOffsetMs = state.now - Date.now();
   }
 
-  // Highlight newly arrived call briefly
   const newestRow = Array.isArray(state.recent) && state.recent.length > 0 ? state.recent[0] : null;
   if (newestRow) {
     const k = callKey(newestRow);
@@ -604,9 +560,6 @@ function renderState(state, force = false) {
   for (const tabBtn of document.querySelectorAll(".tab")) {
     tabBtn.classList.toggle("tab--active", tabBtn.dataset.view === activeView);
   }
-  for (const pill of document.querySelectorAll(".tier-pill")) {
-    pill.classList.toggle("tier-pill--active", pill.dataset.tier === selectedTier);
-  }
 
   const sessions = Array.isArray(state.sessions) ? state.sessions : [];
   const filteredSessions =
@@ -689,53 +642,27 @@ function renderState(state, force = false) {
     el("overview-container").classList.remove("hidden");
     el("sessions-container").classList.add("hidden");
 
-    let rows = [];
-    let scopeLabel = "All time";
-    if (activeView === "session") {
-      const cur = state.currentSession || null;
-      rows = cur ? cur.recent || [] : [];
-      if (selectedProject !== "ALL") {
-        rows = rows.filter((r) => (r.project || "earlier") === selectedProject);
-      }
-      scopeLabel = `This session · ${state.currentSessionLabel || cur?.project || "active"}`;
-    } else {
-      rows = Array.isArray(state.recent) ? state.recent : [];
-      if (selectedProject !== "ALL") {
-        rows = rows.filter((r) => (r.project || "earlier") === selectedProject);
-      }
-      scopeLabel = selectedProject === "ALL" ? "All time" : `All time · ${selectedProject}`;
-    }
-
-    const useServerAllTotals = activeView === "all" && selectedProject === "ALL";
-    const computed = useServerAllTotals
-      ? { totals: state.totals || {}, byTool: state.byTool || [] }
-      : aggregateClientRows(rows);
-    const t = computed.totals;
-    const byTool = computed.byTool;
+    // Server-computed totals across ALL calls in this scope (never truncated)
+    const { scopeLabel, totals: t, byTool, rows } = resolveOverviewScope(state);
 
     const totalCalls = Number(t.totalCalls || 0);
+    const totalApiCalls = Number(t.totalApiCalls || totalCalls);
     const totalRaw = Number(t.totalRawTokens || 0);
     const totalRet = Number(t.totalReturnedTokens || 0);
-    const savedTok = Math.max(0, totalRaw - totalRet);
+    const savedTok = Number(t.tokensSaved ?? Math.max(0, totalRaw - totalRet));
 
-    const comparisons = Array.isArray(t.savingsComparisons)
-      ? t.savingsComparisons
-      : computeClientSavings(totalRaw, totalRet, Number(t.estimatedCostUsd || 0), Number(t.postPromoEstimateUsd || 0));
-    const activeTierObj = comparisons.find((c) => c.id === selectedTier) || comparisons[2] || comparisons[0];
-    const refMeta = REF_MODELS.find((m) => m.id === selectedTier) || REF_MODELS[2];
-
-    // Unified Hero Card
+    // Unified Hero Card (honest server-computed metrics)
     el("hero-kicker").textContent = `${scopeLabel} • ${totalCalls} call${totalCalls === 1 ? "" : "s"}${totalCalls ? ` • avg ${fmtSec(t.avgLatencyMs)}` : ""}`;
     el("hero-saved-tok").textContent = fmtTokens(savedTok);
     el("hero-pct-pill").textContent = `${Number(t.netCompressionPct || 0).toFixed(1)}%`;
 
-    if (activeTierObj && totalRaw > 0) {
-      el("hero-saved-usd").textContent = `-${fmtUsd(activeTierObj.netSavedUsd)}`;
-      el("hero-money-sub").textContent = `${fmtUsd(activeTierObj.withoutOffloaderUsd)} → ${fmtUsd(activeTierObj.withOffloaderUsd)} (${refMeta.short})`;
-    } else {
-      el("hero-saved-usd").textContent = "$0.00";
-      el("hero-money-sub").textContent = `vs ${refMeta.short} ($${refMeta.inputPerMillion.toFixed(2)}/M)`;
-    }
+    el("hero-cost-big").textContent = fmtUsd(t.estimatedCostUsd);
+    el("hero-cost-sub").textContent =
+      t.postPromoEstimateUsd !== null && t.postPromoEstimateUsd !== undefined
+        ? `worker spend (~${fmtUsd(t.postPromoEstimateUsd)} Meta post-promo)`
+        : cfg.activePreset === "ollama"
+          ? "local Ollama ($0.00)"
+          : "worker API spend";
 
     if (totalRaw > 0) {
       const retPct = Math.min(100, Math.max(0.8, (totalRet / totalRaw) * 100));
@@ -751,43 +678,7 @@ function renderState(state, force = false) {
       t.citationAccuracyPct !== null && t.citationAccuracyPct !== undefined
         ? `cite: ${t.citationAccuracyPct}% (${t.citationsVerified}/${t.citationsTotal})`
         : "cite: —";
-    el("stat-cost").textContent = `worker: $${Number(t.estimatedCostUsd || 0).toFixed(2)} (~$${Number(t.postPromoEstimateUsd || 0).toFixed(3)} paid)`;
-
-    // Collapsible 3-tier breakdown
-    el("cost-breakdown").classList.toggle("hidden", !breakdownOpen);
-    el("btn-toggle-breakdown").textContent = breakdownOpen ? "Details ▴" : "Details ▾";
-    if (breakdownOpen) {
-      const savingsHost = el("savings-table");
-      savingsHost.replaceChildren();
-      const head = document.createElement("div");
-      head.className = "savings-row savings-row--head";
-      for (const label of ["Primary Tier", "Without", "With", "Saved"]) {
-        const span = document.createElement("span");
-        span.className = label === "Primary Tier" ? "" : "savings-num";
-        span.textContent = label;
-        head.append(span);
-      }
-      savingsHost.append(head);
-      for (const c of comparisons) {
-        const r = document.createElement("div");
-        r.className = "savings-row";
-        const m = document.createElement("span");
-        m.className = "savings-model";
-        m.textContent = `${c.label} ($${c.inputPerMillion.toFixed(2)}/M)`;
-        const w = document.createElement("span");
-        w.className = "savings-num muted";
-        w.textContent = fmtUsd(c.withoutOffloaderUsd);
-        const wi = document.createElement("span");
-        wi.className = "savings-num";
-        wi.textContent = fmtUsd(c.withOffloaderUsd);
-        const sv = document.createElement("span");
-        sv.className = "savings-num savings-win";
-        sv.textContent = `-${fmtUsd(c.netSavedUsd)}`;
-        sv.title = `Post-promo net saved: ${fmtUsd(c.netSavedPostPromoUsd)}`;
-        r.append(m, w, wi, sv);
-        savingsHost.append(r);
-      }
-    }
+    el("stat-reqs").textContent = `${totalApiCalls} API req${totalApiCalls === 1 ? "" : "s"}${t.errorCount ? ` · ${t.errorCount} err` : ""}`;
 
     // Collapsible By-Tool drawer inside Call Activity card
     el("tools-drawer").classList.toggle("hidden", !toolsOpen);
@@ -826,8 +717,13 @@ function renderState(state, force = false) {
       }
     }
 
-    // Recent calls (above the fold, click to expand!)
-    el("recent-meta").textContent = rows.length ? `${rows.length} calls · tap to inspect` : "";
+    // Recent calls
+    el("recent-meta").textContent =
+      rows.length > 0
+        ? totalCalls > rows.length
+          ? `showing latest ${rows.length} of ${totalCalls}`
+          : `${rows.length} call${rows.length === 1 ? "" : "s"} · tap to inspect`
+        : "";
     const recentList = el("recent-list");
     recentList.replaceChildren();
     if (rows.length === 0) {
@@ -849,7 +745,7 @@ function renderState(state, force = false) {
   setError("");
 }
 
-const app = new App({ name: "Offload Monitor", version: "2.1.1" }, {});
+const app = new App({ name: "Offload Monitor", version: "2.2.0" }, {});
 
 app.ontoolresult = (result) => {
   if (result?.structuredContent?.benchmark) {
@@ -924,18 +820,6 @@ for (const tabBtn of document.querySelectorAll(".tab")) {
   });
 }
 
-for (const pill of document.querySelectorAll(".tier-pill")) {
-  pill.addEventListener("click", () => {
-    selectedTier = pill.dataset.tier || "flagship_opus";
-    if (latestState) renderState(latestState);
-  });
-}
-
-el("btn-toggle-breakdown").addEventListener("click", () => {
-  breakdownOpen = !breakdownOpen;
-  if (latestState) renderState(latestState);
-});
-
 el("btn-toggle-tools").addEventListener("click", () => {
   toolsOpen = !toolsOpen;
   if (latestState) renderState(latestState);
@@ -978,23 +862,18 @@ function toggleSettings(forceState) {
   }
 }
 
-const WIZARD_PORTALS = {
-  meta: {
-    url: "https://dev.meta.ai",
-    hint: "Sign in at dev.meta.ai → API Keys → Create Key",
-    defaultModel: "muse-ember-1.1",
-  },
-  openrouter: {
-    url: "https://openrouter.ai/keys",
-    hint: "Sign in at openrouter.ai/keys → Create Key (no card required)",
-    defaultModel: "meta/muse-ember-1.1:free",
-  },
-  ollama: {
-    url: "",
-    hint: "Make sure Ollama is running locally (ollama serve)",
-    defaultModel: "qwen2.5-coder:14b",
-  },
-};
+function getWizardPresetMeta(presetName) {
+  const fromServer = latestState?.config?.presets?.[presetName];
+  if (fromServer) {
+    return {
+      url: fromServer.portalUrl || "",
+      hint: fromServer.portalHint || "",
+      model: fromServer.model || "",
+      apiKeyConfigured: Boolean(fromServer.apiKeyConfigured),
+    };
+  }
+  return { url: "", hint: "", model: "", apiKeyConfigured: presetName === "ollama" };
+}
 
 function renderWizardStep() {
   el("wizard-card").classList.toggle("hidden", !wizardOpen);
@@ -1009,18 +888,17 @@ function renderWizardStep() {
   }
 
   if (wizardStep === 2) {
-    const p = WIZARD_PORTALS[wizardPreset] || WIZARD_PORTALS.meta;
-    const presetCfg = latestState?.config?.presets?.[wizardPreset];
+    const p = getWizardPresetMeta(wizardPreset);
     el("wiz-step2-title").textContent =
       wizardPreset === "ollama"
         ? "Verify your local Ollama server:"
         : `Connect your ${wizardPreset === "meta" ? "Meta Model API" : "OpenRouter"} key:`;
-    el("wiz-portal-hint").textContent = p.hint;
+    el("wiz-portal-hint").textContent = p.hint || "Configure your provider credentials";
     const canOpenLinks = Boolean(app.getHostCapabilities()?.openLinks);
     el("btn-wiz-portal").classList.toggle("hidden", !p.url || !canOpenLinks);
     el("wiz-key-field").classList.toggle("hidden", wizardPreset === "ollama");
-    el("wiz-model").value = presetCfg?.model || p.defaultModel;
-    el("wiz-api-key").placeholder = presetCfg?.apiKeyConfigured
+    el("wiz-model").value = p.model;
+    el("wiz-api-key").placeholder = p.apiKeyConfigured
       ? "Key already saved — leave blank to keep & test, or paste a new key"
       : "Paste your API key here (masked, never visible to chat/LLM)";
   }
@@ -1069,7 +947,7 @@ el("btn-wiz-back-2").addEventListener("click", () => {
 });
 
 el("btn-wiz-portal").addEventListener("click", async () => {
-  const url = WIZARD_PORTALS[wizardPreset]?.url;
+  const url = getWizardPresetMeta(wizardPreset).url;
   if (url) {
     try {
       await app.openLink({ url });
@@ -1088,7 +966,6 @@ el("btn-wiz-connect").addEventListener("click", async () => {
   try {
     const apiKey = el("wiz-api-key").value.trim();
     const model = el("wiz-model").value.trim();
-    // Clear key from DOM input immediately
     el("wiz-api-key").value = "";
     const res = await app.callServerTool({
       name: "app_save_api_key",
@@ -1161,13 +1038,14 @@ el("set-preset").addEventListener("change", () => {
   const presetName = el("set-preset").value;
   const presetInfo = latestState?.config?.presets?.[presetName];
   if (presetInfo) {
+    el("set-base-url").value = presetInfo.baseUrl || "";
     el("set-model").value = presetInfo.model || "";
     el("set-effort").value = presetInfo.reasoningEffort ?? "";
-    el("settings-status").textContent = presetInfo.apiKeyConfigured ? "key ready" : "run setup-wizard";
+    el("settings-status").textContent = keyStatusLabel(presetName, presetInfo.apiKeyConfigured);
   }
 });
 
-for (const id of ["set-model", "set-effort", "set-concurrency"]) {
+for (const id of ["set-base-url", "set-model", "set-effort", "set-concurrency"]) {
   el(id).addEventListener("input", () => {
     settingsDirty = true;
   });
@@ -1179,14 +1057,19 @@ el("btn-save-settings").addEventListener("click", async () => {
       name: "app_update_settings",
       arguments: {
         activePreset: el("set-preset").value,
+        baseUrl: el("set-base-url").value.trim(),
         model: el("set-model").value.trim(),
         reasoningEffort: el("set-effort").value,
         maxConcurrency: Number(el("set-concurrency").value) || 4,
       },
     });
+    if (res?.isError) {
+      setError(res?.content?.[0]?.text || "Save failed");
+      return;
+    }
     settingsDirty = false;
     el("settings-status").textContent = "saved!";
-    if (res?.structuredContent) renderState(res.structuredContent);
+    if (res?.structuredContent) renderState(res.structuredContent, true);
   } catch (err) {
     setError(`Save failed: ${err?.message || String(err)}`);
   }
@@ -1212,7 +1095,7 @@ el("btn-reset").addEventListener("click", async () => {
   btn.classList.remove("confirming");
   try {
     const res = await app.callServerTool({ name: "app_reset_metrics", arguments: {} });
-    if (res?.structuredContent) renderState(res.structuredContent);
+    if (res?.structuredContent) renderState(res.structuredContent, true);
     else await pollNow();
   } catch (err) {
     setError(`Reset failed: ${err?.message || String(err)}`);

@@ -1,11 +1,11 @@
 {
   "name": "offload-worker",
   "displayName": "Offload Worker",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "logo": "assets/logo.svg",
-  "description": "Provider-agnostic MCP worker (Meta Muse Ember 1.1, OpenRouter, or local Ollama) with automatic per-conversation routing, outbound secret redaction, live Offload Monitor side-pane UI, rate-limit gauges, and a 1-click 4-gate self-benchmark.",
+  "description": "Zero-dependency, provider-agnostic MCP worker (Meta Muse Ember 1.1, OpenRouter, Ollama, or any OpenAI-compatible API) with outbound secret redaction, local file/diff citation verification, live Offload Monitor side-pane UI, and a blind 4-gate self-benchmark.",
   "suggestedPrompts": [
-    "Open the Offload Monitor side pane to track live session savings",
+    "Open the Offload Monitor side pane to track live session telemetry",
     "Use offload_read to map a subsystem's architecture",
     "Run offload_review on my current git diff for bugs and edge cases"
   ]

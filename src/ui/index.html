@@ -56,8 +56,8 @@
               <div class="wiz-opt-sub">meta/muse-ember-1.1:free (~50 req/day) or any OpenRouter model</div>
             </button>
             <button class="wiz-option" data-wiz-preset="ollama" type="button">
-              <div class="wiz-opt-title">Local Ollama <span class="pct-pill">Offline</span></div>
-              <div class="wiz-opt-sub">100% private on your machine · no API key needed</div>
+              <div class="wiz-opt-title">Local Ollama <span class="pct-pill">Local</span></div>
+              <div class="wiz-opt-sub">Runs locally on localhost:11434 · no API key needed</div>
             </button>
           </div>
           <div class="wiz-footer">
@@ -93,7 +93,7 @@
           <div id="wiz-done-title" class="wiz-success">Connected and ready!</div>
           <div id="wiz-done-sub" class="muted">Your worker is live and will automatically offload heavy reads, logs, and reviews.</div>
           <div class="wiz-footer">
-            <button id="btn-wiz-selftest" class="btn" type="button">Run 13s Self-Test</button>
+            <button id="btn-wiz-selftest" class="btn" type="button">Run Self-Test</button>
             <button id="btn-wiz-finish" class="btn btn--primary" type="button">Finish →</button>
           </div>
         </div>
@@ -134,6 +134,10 @@
             </select>
           </label>
           <label class="field field--wide">
+            <span>Base URL (HTTPS, or HTTP for localhost)</span>
+            <input id="set-base-url" type="url" placeholder="https://api.meta.ai/v1" />
+          </label>
+          <label class="field field--wide">
             <span>Model ID</span>
             <input id="set-model" type="text" placeholder="muse-ember-1.1" />
           </label>
@@ -150,7 +154,7 @@
           <div class="settings-actions-left">
             <button id="btn-save-settings" class="btn btn--primary" type="button">Save</button>
             <button id="btn-open-wizard" class="btn" type="button" title="Open guided 3-step provider & key setup">Setup Wizard</button>
-            <button id="btn-bench" class="btn" type="button" title="Run 4-gate safety, citation, and bug-recall benchmark">Run Self-Test</button>
+            <button id="btn-bench" class="btn" type="button" title="Run 4-gate safety, citation, and blind bug-recall benchmark">Run Self-Test</button>
           </div>
           <button id="btn-reset" class="btn btn--danger" type="button" title="Clear local metrics.jsonl">Reset Metrics</button>
         </div>
@@ -190,13 +194,13 @@
               <div class="hero-kicker" id="hero-kicker">This session</div>
               <div class="hero-big-row">
                 <span id="hero-saved-tok" class="hero-big">0</span>
-                <span class="hero-unit">tokens saved</span>
+                <span class="hero-unit">tokens kept out</span>
                 <span id="hero-pct-pill" class="pct-pill">0%</span>
               </div>
             </div>
             <div class="hero-money">
-              <div id="hero-saved-usd" class="money-big">$0.00</div>
-              <div id="hero-money-sub" class="money-sub">vs Flagship/Opus</div>
+              <div id="hero-cost-big" class="money-big">$0.00</div>
+              <div id="hero-cost-sub" class="money-sub">worker spend</div>
             </div>
           </div>
 
@@ -208,24 +212,7 @@
           <div class="hero-stats-row">
             <span id="stat-flow" class="mono muted">0 → 0 tok</span>
             <span id="stat-citations" class="mono muted">cite: —</span>
-            <span id="stat-cost" class="mono muted">worker: $0.00</span>
-          </div>
-
-          <div class="tier-row">
-            <span class="tier-label muted">Compare vs:</span>
-            <div class="tier-pills" role="group" aria-label="Primary model cost baseline">
-              <button class="tier-pill" data-tier="hydrogen" type="button">Hydrogen $1.50</button>
-              <button class="tier-pill" data-tier="pro_sonnet" type="button">Pro/Sonnet $2</button>
-              <button class="tier-pill tier-pill--active" data-tier="flagship_opus" type="button">Flagship/Opus $4</button>
-            </div>
-            <button id="btn-toggle-breakdown" class="link-btn" type="button">Details ▾</button>
-          </div>
-
-          <div id="cost-breakdown" class="breakdown hidden">
-            <div id="savings-table" class="savings-table"></div>
-            <div class="savings-note muted">
-              Conservative 1x uncached input baseline; multi-turn chats re-read context across turns, so real savings are higher.
-            </div>
+            <span id="stat-reqs" class="mono muted">0 API reqs</span>
           </div>
         </section>
 

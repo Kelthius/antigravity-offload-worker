@@ -1,5 +1,3 @@
-// Intentional clean control fixture with no bugs for offload_review false-positive testing.
-
 export function clamp(value, min, max) {
   if (!Number.isFinite(value) || !Number.isFinite(min) || !Number.isFinite(max)) {
     throw new TypeError("clamp arguments must be finite numbers");

@@ -16,6 +16,7 @@ import {
   saveApiKeyAndTest,
   startNewSession,
   runSelfBenchmark,
+  cleanupProcessJobs,
 } from "./core.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -287,6 +288,7 @@ const TOOLS = [
         baseUrl: { type: "string" },
         reasoningEffort: { type: "string" },
         maxConcurrency: { type: "integer" },
+        maxInputBytes: { type: "integer" },
         timeoutMs: { type: "integer" },
       },
     },
@@ -388,7 +390,7 @@ async function handleRequest(req) {
       },
       serverInfo: {
         name: "offload-worker",
-        version: "2.1.0",
+        version: "2.2.0",
       },
     });
     return;
@@ -605,3 +607,12 @@ rl.on("line", (line) => {
     }
   });
 });
+
+function handleShutdown(code = 0) {
+  cleanupProcessJobs();
+  process.exit(code);
+}
+
+process.on("SIGINT", () => handleShutdown(0));
+process.on("SIGTERM", () => handleShutdown(0));
+process.on("exit", () => cleanupProcessJobs());

@@ -31,7 +31,9 @@ jobs:
         run: test -s dist/monitor.html
 
       - name: Run offline unit & MCP protocol suite (zero npm install)
-        run: npm test
+        run: |
+          npm test
+          node scripts/setup-wizard.mjs --check
 
       - name: Verify repository secret hygiene
         shell: bash
@@ -48,7 +50,7 @@ jobs:
             }
             const secretRegex = /LLM_[A-Za-z0-9_-]{24,}|sk-or-v1-[A-Za-z0-9]{24,}|sk-ant-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/;
             const ignoreDirs = new Set([".git", "node_modules", "dist", "assets"]);
-            const allowFixtures = new Set(["scripts/benchmark.mjs", "scripts/smoke-test.mjs"]);
+            const allowFixtures = new Set(["scripts/benchmark.mjs", "scripts/lib/benchmark.mjs", "scripts/smoke-test.mjs"]);
             const safeDummyTokens = /LLM_1234567890abcdefghijklmno|AKIA1234567890ABCDEF/g;
             let hits = 0;
             function walk(dir) {
@@ -83,4 +85,6 @@ jobs:
 
       - run: npm ci
       - run: npm run build:ui
+      - name: Ensure committed dist/monitor.html is up to date
+        run: git diff --exit-code dist/monitor.html
       - run: npm test
