@@ -22,7 +22,6 @@ const EMPTY_TOTALS = {
   citationsTotal: 0,
   citationAccuracyPct: null,
   estimatedCostUsd: 0,
-  postPromoEstimateUsd: null,
 };
 
 let latestState = null;
@@ -260,16 +259,41 @@ function keyStatusLabel(presetName, configured) {
   return configured ? "key saved locally" : "missing key";
 }
 
+const BUILTIN_PRESET_LABELS = {
+  meta: "Meta Model API (Muse Ember 1.1)",
+  openrouter: "OpenRouter",
+  ollama: "Local Ollama",
+};
+
 function populateSettingsForm(cfg) {
   if (!cfg || settingsDirty) return;
   const presetEl = el("set-preset");
-  if (presetEl.querySelector(`option[value="${cfg.activePreset}"]`)) {
+  const presetNames = Object.keys(cfg.presets || {});
+  if (presetNames.length > 0) {
+    const existingValues = Array.from(presetEl.options, (o) => o.value);
+    const sameOrder =
+      existingValues.length === presetNames.length &&
+      existingValues.every((v, idx) => v === presetNames[idx]);
+    if (!sameOrder) {
+      presetEl.replaceChildren();
+      for (const name of presetNames) {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = BUILTIN_PRESET_LABELS[name] || name;
+        presetEl.append(opt);
+      }
+    }
+  }
+  if (Array.from(presetEl.options).some((o) => o.value === cfg.activePreset)) {
     presetEl.value = cfg.activePreset;
   }
   el("set-base-url").value = cfg.baseUrl || "";
   el("set-model").value = cfg.model || "";
   el("set-effort").value = cfg.reasoningEffort ?? "auto";
   el("set-concurrency").value = String(cfg.maxConcurrency || 4);
+  el("set-max-input-kb").value = String(Math.round(Number(cfg.maxInputBytes || 600_000) / 1000));
+  el("set-timeout-sec").value = String(Math.round(Number(cfg.timeoutMs || 90_000) / 1000));
+  el("set-allowed-roots").value = Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots.join(", ") : "";
   el("settings-status").textContent = keyStatusLabel(cfg.activePreset, cfg.apiKeyConfigured);
 }
 
@@ -324,7 +348,7 @@ function renderBenchmarkCard(result, errMsg) {
     verdictEl.textContent = "RUNNING…";
     const div = document.createElement("div");
     div.className = "muted";
-    div.textContent = "Running 4 gates (safety + 7-pattern redaction, compression/citations, blind planted bugs, clean control)…";
+    div.textContent = "Running 4 gates (safety + 9-pattern redaction, compression/refs, blind planted bugs, clean control)…";
     body.append(div);
     return;
   }
@@ -339,9 +363,9 @@ function renderBenchmarkCard(result, errMsg) {
 
   const rows = [
     ["Model", `${result.modelVerified} (${result.effortSetting})`],
-    ["Safety & Redaction", result.safetyOk ? `PASS (${result.secretsTested || 7} secret types)` : "FAIL"],
+    ["Safety & Redaction", result.safetyOk ? `PASS (${result.secretsTested || 9} secret types)` : "FAIL"],
     ["Compression", `${fmtTokens(result.rawTokens)} → ${fmtTokens(result.returnedTokens)} (${result.compressionPct}%)`],
-    ["Citations", `${result.citationsVerified}/${result.citationsTotal} (${result.citationAccuracyPct}%)`],
+    ["File:Line Refs", `${result.citationsVerified}/${result.citationsTotal} (${result.citationAccuracyPct}%)`],
     ["Blind Planted Bugs", `${result.bugsCaught}/${result.bugsTotal} caught`],
     ["Clean Control", result.cleanPassed ? "PASS (0 HIGH/MED)" : `${result.highAlarms} HIGH / ${result.medAlarms} MED`],
     ["Avg Latency", fmtSec(result.avgLatencyMs)],
@@ -382,6 +406,7 @@ function computeRenderSignature(state) {
     activeView,
     selectedProject,
     toolsOpen,
+    settingsOpen,
     wizardOpen,
     freshCallKey,
     [...expandedCalls].sort().join(","),
@@ -402,6 +427,9 @@ function computeRenderSignature(state) {
     cfg.baseUrl,
     cfg.reasoningEffort,
     cfg.maxConcurrency,
+    cfg.maxInputBytes,
+    cfg.timeoutMs,
+    (cfg.allowedRoots || []).join(","),
     cfg.apiKeyConfigured,
     ru.rpm || 0,
     ru.tpm || 0,
@@ -658,11 +686,9 @@ function renderState(state, force = false) {
 
     el("hero-cost-big").textContent = fmtUsd(t.estimatedCostUsd);
     el("hero-cost-sub").textContent =
-      t.postPromoEstimateUsd !== null && t.postPromoEstimateUsd !== undefined
-        ? `worker spend (~${fmtUsd(t.postPromoEstimateUsd)} Meta post-promo)`
-        : cfg.activePreset === "ollama"
-          ? "local Ollama ($0.00)"
-          : "worker API spend";
+      cfg.activePreset === "ollama"
+        ? "local Ollama ($0.00)"
+        : "worker API spend";
 
     if (totalRaw > 0) {
       const retPct = Math.min(100, Math.max(0.8, (totalRet / totalRaw) * 100));
@@ -745,7 +771,7 @@ function renderState(state, force = false) {
   setError("");
 }
 
-const app = new App({ name: "Offload Monitor", version: "2.2.0" }, {});
+const app = new App({ name: "Offload Monitor", version: "2.3.0" }, {});
 
 app.ontoolresult = (result) => {
   if (result?.structuredContent?.benchmark) {
@@ -782,10 +808,18 @@ function startTimers() {
   if (pollTimer) clearInterval(pollTimer);
   if (tickTimer) clearInterval(tickTimer);
   pollTimer = setInterval(() => {
-    if (livePolling) pollNow();
+    if (livePolling && !document.hidden) pollNow();
   }, POLL_INTERVAL_MS);
-  tickTimer = setInterval(renderActiveTimers, TIMER_TICK_MS);
+  tickTimer = setInterval(() => {
+    if (!document.hidden) renderActiveTimers();
+  }, TIMER_TICK_MS);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && livePolling) {
+    pollNow();
+  }
+});
 
 async function triggerBenchmark() {
   if (benchRunning) return;
@@ -1041,11 +1075,22 @@ el("set-preset").addEventListener("change", () => {
     el("set-base-url").value = presetInfo.baseUrl || "";
     el("set-model").value = presetInfo.model || "";
     el("set-effort").value = presetInfo.reasoningEffort ?? "";
+    if (presetInfo.maxInputBytes) {
+      el("set-max-input-kb").value = String(Math.round(Number(presetInfo.maxInputBytes) / 1000));
+    }
     el("settings-status").textContent = keyStatusLabel(presetName, presetInfo.apiKeyConfigured);
   }
 });
 
-for (const id of ["set-base-url", "set-model", "set-effort", "set-concurrency"]) {
+for (const id of [
+  "set-base-url",
+  "set-model",
+  "set-effort",
+  "set-concurrency",
+  "set-max-input-kb",
+  "set-timeout-sec",
+  "set-allowed-roots",
+]) {
   el(id).addEventListener("input", () => {
     settingsDirty = true;
   });
@@ -1053,6 +1098,12 @@ for (const id of ["set-base-url", "set-model", "set-effort", "set-concurrency"])
 
 el("btn-save-settings").addEventListener("click", async () => {
   try {
+    const rawRoots = el("set-allowed-roots").value.trim();
+    const allowedRoots = rawRoots
+      ? rawRoots.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const maxInputKb = Number(el("set-max-input-kb").value);
+    const timeoutSec = Number(el("set-timeout-sec").value);
     const res = await app.callServerTool({
       name: "app_update_settings",
       arguments: {
@@ -1061,6 +1112,9 @@ el("btn-save-settings").addEventListener("click", async () => {
         model: el("set-model").value.trim(),
         reasoningEffort: el("set-effort").value,
         maxConcurrency: Number(el("set-concurrency").value) || 4,
+        maxInputBytes: Number.isFinite(maxInputKb) ? Math.round(maxInputKb * 1000) : undefined,
+        timeoutMs: Number.isFinite(timeoutSec) ? Math.round(timeoutSec * 1000) : undefined,
+        allowedRoots,
       },
     });
     if (res?.isError) {

@@ -37,6 +37,7 @@ function parseArgs(argv) {
 }
 
 const runtimeOpts = parseArgs(process.argv.slice(2));
+const inFlightControllers = new Map();
 
 let cachedHtmlPath = "";
 let cachedHtmlMtime = -1;
@@ -290,6 +291,10 @@ const TOOLS = [
         maxConcurrency: { type: "integer" },
         maxInputBytes: { type: "integer" },
         timeoutMs: { type: "integer" },
+        allowedRoots: {
+          type: "array",
+          items: { type: "string" },
+        },
       },
     },
     _meta: {
@@ -390,13 +395,22 @@ async function handleRequest(req) {
       },
       serverInfo: {
         name: "offload-worker",
-        version: "2.2.0",
+        version: "2.3.0",
       },
     });
     return;
   }
 
-  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+  if (method === "notifications/initialized") {
+    return;
+  }
+
+  if (method === "notifications/cancelled") {
+    const reqId = params?.requestId;
+    if (reqId !== undefined && inFlightControllers.has(reqId)) {
+      inFlightControllers.get(reqId).abort();
+      inFlightControllers.delete(reqId);
+    }
     return;
   }
 
@@ -456,6 +470,11 @@ async function handleRequest(req) {
   if (method === "tools/call") {
     const name = params?.name;
     const args = params?.arguments || {};
+    const controller = new AbortController();
+    if (id !== undefined) {
+      inFlightControllers.set(id, controller);
+    }
+    const callOpts = { ...runtimeOpts, signal: controller.signal };
     try {
       if (name === "offload_monitor" || name === "app_get_monitor_state") {
         const snapshot = getMonitorSnapshot(
@@ -488,7 +507,10 @@ async function handleRequest(req) {
       }
 
       if (name === "app_save_api_key") {
-        const testResult = await saveApiKeyAndTest(runtimeOpts.dataDir, runtimeOpts.configPath, args);
+        const testResult = await saveApiKeyAndTest(runtimeOpts.dataDir, runtimeOpts.configPath, {
+          ...args,
+          signal: controller.signal,
+        });
         const snapshot = getMonitorSnapshot(runtimeOpts.dataDir, runtimeOpts.configPath, 60);
         sendResult(id, {
           content: [
@@ -522,6 +544,7 @@ async function handleRequest(req) {
           dataDir: runtimeOpts.dataDir,
           configPath: runtimeOpts.configPath,
           recordLive: false,
+          signal: controller.signal,
         });
         sendResult(id, {
           content: [
@@ -548,19 +571,19 @@ async function handleRequest(req) {
       let text;
       switch (name) {
         case "offload_read":
-          text = await runOffloadRead(args, runtimeOpts);
+          text = await runOffloadRead(args, callOpts);
           break;
         case "offload_log":
-          text = await runOffloadLog(args, runtimeOpts);
+          text = await runOffloadLog(args, callOpts);
           break;
         case "offload_review":
-          text = await runOffloadReview(args, runtimeOpts);
+          text = await runOffloadReview(args, callOpts);
           break;
         case "offload_batch":
-          text = await runOffloadBatch(args, runtimeOpts);
+          text = await runOffloadBatch(args, callOpts);
           break;
         case "offload_draft":
-          text = await runOffloadDraft(args, runtimeOpts);
+          text = await runOffloadDraft(args, callOpts);
           break;
         case "offload_stats":
           text = runOffloadStats(args, runtimeOpts);
@@ -577,6 +600,10 @@ async function handleRequest(req) {
         isError: true,
         content: [{ type: "text", text: `Error in ${name}: ${err.message}` }],
       });
+    } finally {
+      if (id !== undefined) {
+        inFlightControllers.delete(id);
+      }
     }
     return;
   }

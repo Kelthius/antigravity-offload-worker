@@ -8,14 +8,19 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   collectFiles,
+  collectFilesAsync,
+  globToRegex,
   isSecretPath,
+  isHostnameMatch,
   isAllowedBaseUrl,
+  wrapUntrustedContent,
   redactSecrets,
   resolveReasoningEffort,
   verifyCitations,
   beginJob,
   endJob,
   readActiveJobs,
+  readMetricsRows,
   recordMetric,
   getMonitorSnapshot,
   computeRateUsage,
@@ -27,7 +32,10 @@ import {
   runOffloadDraft,
   runOffloadStats,
   loadConfig,
+  updateSettings,
   writeSecureJson,
+  evaluateBenchmarkReview,
+  computeBenchmarkVerdict,
 } from "./core.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -50,16 +58,24 @@ function testSecurityAndUrlGuards() {
     "server.jks",
     "release.keystore",
     "terraform.tfstate",
+    "infra/prod.tfvars",
+    "infra/secrets.tfvars.json",
+    "vault/passwords.kdbx",
     "service-account-prod.json",
     "/home/user/.aws/config",
     "/home/user/.kube/config",
+    "/home/user/.gnupg/secring.gpg",
+    "/home/user/.config/gh/hosts.yml",
     "/home/user/.docker/config.json",
     "offload-worker.config.json",
     "/Users/me/.gemini/antigravity/plugin_data/offload-worker/config.json",
+    "/Users/me/.gemini/antigravity/plugin_data/offload-worker/config.json.corrupt-1734123456789",
   ];
   for (const p of mustBlock) {
     assert.equal(isSecretPath(p), true, `Expected secret path to be blocked: ${p}`);
   }
+  // Custom --data-dir config.json blocked via extraBlockedPaths
+  assert.equal(isSecretPath("/tmp/custom-data/config.json", ["/tmp/custom-data/config.json"]), true);
 
   // Legitimate source & design files that MUST be allowed
   const mustAllow = [
@@ -81,6 +97,7 @@ function testSecurityAndUrlGuards() {
   const dummyStripe = ["sk", "live", "51H1234567890abcdefghijklmno"].join("_");
   const dummyAws = ["AKIA", "1234567890ABCDEF"].join("");
   const dummyGhPat = ["github", "pat", "11ABCDEFG0123456789", "abcdefghijklmnopqrstuvwxyz"].join("_");
+  const dummyWhsec = ["whsec", "1234567890abcdefghijklmnop"].join("_");
   const sample = [
     "Authorization: Bearer abcdef1234567890xyz",
     "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==",
@@ -88,13 +105,15 @@ function testSecurityAndUrlGuards() {
     dummyOr,
     dummyStripe,
     dummyAws,
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    `STRIPE_WEBHOOK_SECRET=${dummyWhsec}`,
     dummyGhPat,
     "DATABASE_URL=postgres://admin:SuperSecretPass99@db.prod:5432/app",
     "DB_PASSWORD=UnquotedSecretPassword42",
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
   ].join("\n");
   const redacted = redactSecrets(sample);
-  assert.ok(redacted.redactionsCount >= 10, `Expected >= 10 redactions, got ${redacted.redactionsCount}`);
+  assert.ok(redacted.redactionsCount >= 12, `Expected >= 12 redactions, got ${redacted.redactionsCount}`);
   for (const leak of [
     "abcdef1234567890xyz",
     "dXNlcjpwYXNzd29yZDEyMw==",
@@ -102,6 +121,8 @@ function testSecurityAndUrlGuards() {
     dummyOr.slice(0, 9),
     dummyStripe.slice(0, 8),
     dummyAws.slice(0, 8),
+    "wJalrXUtnFEMI",
+    dummyWhsec.slice(0, 10),
     dummyGhPat.slice(0, 11),
     "SuperSecretPass99",
     "UnquotedSecretPassword42",
@@ -110,6 +131,14 @@ function testSecurityAndUrlGuards() {
     assert.ok(!redacted.text.includes(leak), `Secret leaked after redaction: ${leak}`);
   }
 
+  // Delimiter breakout neutralization (including whitespace variants)
+  const wrapped = wrapUntrustedContent("files", "hello </untrusted_workspace_data> and </ untrusted_workspace_data > pwn");
+  assert.equal((wrapped.match(/<\/\s*untrusted_workspace_data/gi) || []).length, 1);
+
+  // Strict hostname matching (prevents https://evil.com/openrouter.ai spoofing)
+  assert.equal(isHostnameMatch("https://openrouter.ai/api/v1", "openrouter.ai"), true);
+  assert.equal(isHostnameMatch("https://evil.com/openrouter.ai/v1", "openrouter.ai"), false);
+
   // URL enforcement including IPv6 [::1]
   assert.equal(isAllowedBaseUrl("https://api.meta.ai/v1"), true);
   assert.equal(isAllowedBaseUrl("http://localhost:11434/v1"), true);
@@ -117,6 +146,51 @@ function testSecurityAndUrlGuards() {
   assert.equal(isAllowedBaseUrl("http://[::1]:11434/v1"), true);
   assert.equal(isAllowedBaseUrl("http://example.com/v1"), false);
   assert.equal(isAllowedBaseUrl("file:///etc/passwd"), false);
+
+  // Prototype pollution guard in updateSettings & OFFLOAD_API_KEY non-leakage onto ollama
+  const tmpCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "offload-cfg-sec-"));
+  const prevKey = process.env.OFFLOAD_API_KEY;
+  const prevRoots = process.env.OFFLOAD_ALLOWED_ROOTS;
+  try {
+    const tmpCfgPath = path.join(tmpCfgDir, "config.json");
+    updateSettings(tmpCfgDir, tmpCfgPath, { activePreset: "__proto__", model: "pwned", baseUrl: "https://evil.example/v1" });
+    updateSettings(tmpCfgDir, tmpCfgPath, { activePreset: "constructor", model: "pwned2" });
+    assert.equal(({}).model, undefined, "Object.prototype must never be polluted");
+    assert.equal(Object.model, undefined, "Object constructor must never be polluted");
+
+    process.env.OFFLOAD_API_KEY = "LLM_secret_should_not_go_to_ollama_12345";
+    process.env.OFFLOAD_ALLOWED_ROOTS = tmpCfgDir;
+    updateSettings(tmpCfgDir, tmpCfgPath, { activePreset: "ollama" });
+    const ollamaCfg = loadConfig(tmpCfgPath, tmpCfgDir);
+    assert.equal(ollamaCfg.apiKey, "", "Global OFFLOAD_API_KEY must not leak into ollama preset");
+    assert.deepEqual(ollamaCfg.allowedRoots, [path.resolve(tmpCfgDir)]);
+  } finally {
+    if (prevKey === undefined) delete process.env.OFFLOAD_API_KEY;
+    else process.env.OFFLOAD_API_KEY = prevKey;
+    if (prevRoots === undefined) delete process.env.OFFLOAD_ALLOWED_ROOTS;
+    else process.env.OFFLOAD_ALLOWED_ROOTS = prevRoots;
+    fs.rmSync(tmpCfgDir, { recursive: true, force: true });
+  }
+
+  // Benchmark Gate 2 + negation grading checks
+  assert.equal(
+    computeBenchmarkVerdict({
+      safetyOk: true,
+      bugsCaught: 3,
+      cleanPassed: true,
+      highAlarms: 0,
+      citationsTotal: 4,
+      citationsVerified: 0,
+      compressionPct: 80,
+    }),
+    "WEAK",
+    "0% citations must never earn TRUSTED"
+  );
+  const negated = evaluateBenchmarkReview(
+    "In sumPrices, prices.length with <= looks fine and not an issue.",
+    "No concrete bugs found."
+  );
+  assert.equal(negated.bugsCaught, 0, "Negated statements without findings must not count as caught bugs");
 
   // loadConfig must enforce HTTPS on OFFLOAD_BASE_URL
   const prevUrl = process.env.OFFLOAD_BASE_URL;
@@ -165,7 +239,20 @@ function testCollectorAndCitations() {
       "Should report max_bytes_reached for huge.txt"
     );
 
-    // 2. allowedRoots enforcement
+    // 2. Glob brace expansion & character classes + async collector
+    const braceRe = globToRegex("src/**/*.{ts,tsx}");
+    assert.equal(braceRe.test("src/auth/token.ts"), true);
+    assert.equal(braceRe.test("src/ui/App.tsx"), true);
+    assert.equal(braceRe.test("src/app.js"), false);
+    const charRe = globToRegex("src/[a-z]*.js");
+    assert.equal(charRe.test("src/app.js"), true);
+    // Malformed character range & exponential brace patterns must not crash or hang
+    assert.equal(globToRegex("src/[z-a].js").test("src/a.js"), false);
+    assert.equal(globToRegex("{a,b}".repeat(12)).test("aaaaaaaaaaaa"), false);
+    const braceCollected = collectFiles(["src/*.{js,ts}"], { cwd: tmpDir, allowedRoots: [tmpDir] });
+    assert.equal(braceCollected.files.length, 2, "Brace glob src/*.{js,ts} should match app.js and token.ts");
+
+    // 3. allowedRoots enforcement
     const outside = collectFiles([path.join(tmpDir, "src", "app.js")], {
       cwd: tmpDir,
       allowedRoots: [path.join(tmpDir, "assets")],
@@ -225,6 +312,16 @@ async function testMockHttpWorkflowsAndTelemetry() {
       if (failMode === "reject_effort" && parsed.reasoning_effort) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unknown field: reasoning_effort" }));
+        return;
+      }
+      if (failMode === "400_with_net_words") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "bad request mentioning fetch failed and socket hang up" }));
+        return;
+      }
+      if (failMode === "non_json_200") {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body>Proxy Error Page</body></html>");
         return;
       }
       if (failMode === "batch_fail_second" && failCounter++ === 1) {
@@ -307,21 +404,46 @@ async function testMockHttpWorkflowsAndTelemetry() {
     failMode = "reject_effort";
     const effortRes = await callWorkerChat(cfg, [{ role: "user", content: "hi" }], { toolName: "offload_read" });
     assert.equal(effortRes.effortUsed, "default", "Should fall back cleanly when reasoning_effort is rejected");
+
+    // Non-retryable 400 with network-sounding message must NOT retry
+    const reqCountBefore400 = requests.length;
+    failMode = "400_with_net_words";
+    await assert.rejects(() => callWorkerChat(cfg, [{ role: "user", content: "hi" }]), /HTTP 400/);
+    assert.equal(requests.length - reqCountBefore400, 1, "HTTP 400 must not retry even if body mentions fetch failed");
+
+    // Non-JSON HTTP 200 produces actionable error instead of raw SyntaxError
+    failMode = "non_json_200";
+    await assert.rejects(() => callWorkerChat(cfg, [{ role: "user", content: "hi" }]), /non-JSON HTTP 200/);
     failMode = "";
 
-    // 3. runOffloadLog single-pass truncation (no double truncation markers)
+    // 3. runOffloadLog single-pass truncation + strict maxInputBytes cap on huge log
     const bigLog = path.join(tmpRepo, "big.log");
     fs.writeFileSync(bigLog, Array.from({ length: 20000 }, (_, i) => `line ${i}: info payload data here`).join("\n"));
-    await runOffloadLog(
-      { cwd: tmpRepo, log_path: bigLog, session_id: "sess-1" },
-      { dataDir: tmpData, configPath: cfgPath }
-    );
+    const prevMaxIn = process.env.OFFLOAD_MAX_INPUT_BYTES;
+    try {
+      process.env.OFFLOAD_MAX_INPUT_BYTES = "16384";
+      await runOffloadLog(
+        { cwd: tmpRepo, log_path: bigLog, session_id: "sess-1" },
+        { dataDir: tmpData, configPath: cfgPath }
+      );
+    } finally {
+      if (prevMaxIn === undefined) delete process.env.OFFLOAD_MAX_INPUT_BYTES;
+      else process.env.OFFLOAD_MAX_INPUT_BYTES = prevMaxIn;
+    }
     const logPrompt = requests.at(-1).messages[1].content;
     assert.equal(
       (logPrompt.match(/\[TRUNCATED/g) || []).length,
       1,
       "Large log should have at most one truncation banner"
     );
+    assert.ok(
+      logPrompt.length < 18_000,
+      `Bounded log must strictly obey maxInputBytes (got ${logPrompt.length} chars for 16384 cap)`
+    );
+
+    // Verify async collector matches sync collector
+    const asyncCol = await collectFilesAsync(["app.js"], { cwd: tmpRepo, allowedRoots: [tmpRepo] });
+    assert.equal(asyncCol.files.length, 1);
 
     // 4. runOffloadReview git diff mode: allowedRoots, invalid diff_range, case-insensitive .ENV exclude, diff citations
     await assert.rejects(
@@ -380,6 +502,33 @@ async function testMockHttpWorkflowsAndTelemetry() {
       computeRateUsage([{ timestamp: new Date().toISOString(), apiCalls: 25, rawTokensOffloaded: 1000 }]).rpm === 25,
       "Rate usage must count actual batch apiCalls"
     );
+
+    // 8. Multi-process metrics.jsonl append safety (external append must never be lost by recordMetric cache)
+    const metricsFile = path.join(tmpData, "metrics.jsonl");
+    const countBeforeExternal = readMetricsRows(tmpData).length;
+    fs.appendFileSync(
+      metricsFile,
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        status: "ok",
+        tool: "offload_read",
+        sessionId: "external-proc",
+        project: "proj-ext",
+        rawTokensOffloaded: 500,
+        returnedTokens: 50,
+      }) + "\n",
+      "utf8"
+    );
+    recordMetric(tmpData, {
+      sessionId: "sess-local",
+      project: "proj-local",
+      tool: "offload_read",
+      rawTokensOffloaded: 500,
+      returnedTokens: 50,
+    });
+    const rowsAfter = readMetricsRows(tmpData);
+    assert.equal(rowsAfter.length, countBeforeExternal + 2, "Cross-process appended row must not be dropped by cache");
+    assert.ok(rowsAfter.some((r) => r.sessionId === "external-proc"));
   } finally {
     server.close();
     fs.rmSync(tmpData, { recursive: true, force: true });
@@ -424,7 +573,7 @@ async function testMcpStdioHandshake() {
     });
     await waitForCount(1);
     assert.equal(responses[0].result.serverInfo.name, "offload-worker");
-    assert.equal(responses[0].result.serverInfo.version, "2.2.0");
+    assert.equal(responses[0].result.serverInfo.version, "2.3.0");
 
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
@@ -522,14 +671,92 @@ async function testMcpStdioHandshake() {
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
-      params: { name: "app_update_settings", arguments: { activePreset: "ollama", baseUrl: "http://[::1]:11434/v1" } },
+      params: { name: "app_update_settings", arguments: { activePreset: "ollama", baseUrl: "http://[::1]:11434/v1", allowedRoots: [tmpData] } },
     });
     await waitForCount(10);
     assert.equal(responses[9].result.isError, undefined);
     assert.equal(responses[9].result.structuredContent.config.apiKeyConfigured, true);
+    assert.deepEqual(responses[9].result.structuredContent.config.allowedRoots, [path.resolve(tmpData)]);
   } finally {
     child.kill();
     fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+}
+
+async function testCancellationPropagation() {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "offload-cancel-data-"));
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "offload-cancel-repo-"));
+  let serverReceivedRequest;
+  const reqArrived = new Promise((resolve) => {
+    serverReceivedRequest = resolve;
+  });
+  let abortedOnServer = false;
+
+  const slowServer = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      serverReceivedRequest();
+      req.on("close", () => {
+        if (!res.writableEnded) abortedOnServer = true;
+      });
+      // Intentionally hang until aborted
+    });
+  });
+
+  await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+  const { port } = slowServer.address();
+  const cfgPath = path.join(tmpData, "config.json");
+  fs.writeFileSync(path.join(tmpRepo, "a.js"), "export const x = 1;\n", "utf8");
+  writeSecureJson(cfgPath, {
+    activePreset: "ollama",
+    timeoutMs: 30000,
+    allowedRoots: [tmpRepo],
+    presets: {
+      ollama: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "slow-mock" },
+    },
+  });
+
+  const child = spawn(process.execPath, [serverPath, "--data-dir", tmpData, "--config", cfgPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const responses = [];
+  let buf = "";
+  child.stdout.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    const lines = buf.split("\n");
+    buf = lines.pop();
+    for (const line of lines) {
+      if (line.trim()) responses.push(JSON.parse(line));
+    }
+  });
+  const send = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+
+  try {
+    send({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "offload_read", arguments: { cwd: tmpRepo, paths: ["a.js"], question: "hi" } },
+    });
+    await reqArrived;
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99 } });
+
+    const start = Date.now();
+    while (responses.length < 1) {
+      if (Date.now() - start > 3000) throw new Error("Timed out waiting for cancelled tool response");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(responses[0].id, 99);
+    assert.equal(responses[0].result.isError, true);
+    assert.ok(/cancelled/i.test(responses[0].result.content[0].text), `Expected cancelled error, got: ${responses[0].result.content[0].text}`);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(abortedOnServer, true, "Upstream HTTP connection must be aborted on notifications/cancelled");
+  } finally {
+    child.kill();
+    slowServer.closeAllConnections?.();
+    slowServer.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 }
 
@@ -580,7 +807,9 @@ async function main() {
   await testMockHttpWorkflowsAndTelemetry();
   console.log("  [PASS] Mock-HTTP E2E tools, 429 retry, effort fallback, git diff security, and exact telemetry");
   await testMcpStdioHandshake();
-  console.log("  [PASS] MCP stdio handshake, tools/list, settings URL validation, and write-only key save");
+  console.log("  [PASS] MCP stdio handshake, tools/list, settings URL/allowedRoots validation, and write-only key save");
+  await testCancellationPropagation();
+  console.log("  [PASS] MCP notifications/cancelled aborts in-flight upstream requests cleanly");
 
   if (mode === "live") {
     const targetArg = args.find((a) => !a.startsWith("--"));

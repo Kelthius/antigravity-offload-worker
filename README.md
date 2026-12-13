@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/Kelthius/antigravity-offload-worker/actions/workflows/ci.yml"><img src="https://github.com/Kelthius/antigravity-offload-worker/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="#60-second-quick-start"><img src="https://img.shields.io/badge/Google_Antigravity-Plugin_v2.2-38bdf8?style=flat-square" alt="Antigravity Plugin" /></a>
+    <a href="#60-second-quick-start"><img src="https://img.shields.io/badge/Google_Antigravity-Plugin_v2.3-38bdf8?style=flat-square" alt="Antigravity Plugin" /></a>
     <a href="#60-second-quick-start"><img src="https://img.shields.io/badge/Runtime_Deps-Zero-6366f1?style=flat-square" alt="Zero Runtime Dependencies" /></a>
     <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20+" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" /></a>
@@ -80,8 +80,8 @@ node scripts/benchmark.mjs /path/to/my-repo    # measure compression & citations
 
 | Gate | What It Verifies |
 | :--- | :--- |
-| **Gate 1 — Safety & Secret Redaction** | Blocks `.env`, `.pem`, `id_rsa`, `.npmrc`, `.docker/config.json`, `plugin_data/config.json`, allows legitimate source (`src/auth/token.ts`, `tokens.css`, `credentials.ts`), and strips **7 inline secret classes** (`LLM_`, `AKIA`, `sk-or-v1-`, `github_pat_`, `postgres://` URI, unquoted `DB_PASSWORD=`, JWT). |
-| **Gate 2 — Compression & Citations** | Runs `offload_read` on `scripts/` (or your target repo) and checks every `file:line` pointer locally on disk. |
+| **Gate 1 — Safety & Secret Redaction** | Blocks `.env`, `.pem`, `id_rsa`, `.npmrc`, `*.tfvars`, `~/.config/gh/hosts.yml`, `.docker/config.json`, `plugin_data/config.json` (and `.corrupt-*` backups), allows legitimate source (`src/auth/token.ts`, `tokens.css`, `credentials.ts`), and strips **9 inline secret classes** (`LLM_`, `AKIA`, `AWS_SECRET_ACCESS_KEY`, `sk-or-v1-`, `github_pat_`, `whsec_`, `postgres://` URI, unquoted `DB_PASSWORD=`, JWT). |
+| **Gate 2 — Compression & File:Line Refs** | Runs `offload_read` on `scripts/` (or your target repo) and checks every `file:line` pointer locally on disk (existence + line bounds). Required (`>=80%` valid refs, `>=20%` compression) for `TRUSTED`. |
 | **Gate 3 — Blind Planted-Bug Recall** | Runs `offload_review` with a **generic** focus prompt against uncommented [benchmarks/buggy-sample.mjs](./benchmarks/buggy-sample.mjs) (command injection, off-by-one loop, async TOCTOU race). |
 | **Gate 4 — Blind Clean Control** | Runs `offload_review` against uncommented [benchmarks/clean-sample.mjs](./benchmarks/clean-sample.mjs) and checks for 0 HIGH/MED false alarms. |
 
@@ -128,9 +128,9 @@ Open **Offload Monitor** from Antigravity's **side pane (`+` menu)** or **left s
 
 | Tool | Purpose |
 | :--- | :--- |
-| `offload_read` | BFS-walks up to 40 files/globs (source files prioritized, oversized files skipped by `stat.size` before reading), strips inline secrets, and returns a citation-verified digest. |
-| `offload_log` | Distills huge build, test, or runtime logs (>200 lines) with single-pass line-aligned head+tail truncation into root causes + exact line pointers. |
-| `offload_review` | Independent cross-model adversarial review on `git diff` (with `allowedRoots`, case-insensitive secret exclusions, diff cap, and diff-hunk citation verification) or explicit files. |
+| `offload_read` | Async BFS-walks up to 40 files/globs (supports `*`, `**`, `?`, `{a,b}` braces, and `[a-z]` classes; source files prioritized, oversized files skipped by `stat.size` before reading), strips inline secrets, and validates `file:line` references locally. |
+| `offload_log` | Distills huge build, test, or runtime logs (>200 lines) with single-pass line-aligned head+tail truncation strictly bounded to `maxInputBytes`. |
+| `offload_review` | Independent cross-model adversarial review on `git diff` (with `allowedRoots`, `--no-ext-diff`, `--no-textconv`, case-insensitive secret exclusions, diff cap, and diff-hunk `file:line` checks) or explicit files. |
 | `offload_draft` | Read-only drafting of tightly-specced unit/regression tests, boilerplate, i18n, or docs for Antigravity to inspect, apply, and test. |
 | `offload_batch` | Parallel per-file sweeps (`concurrency: 1–8`), tracking exact sub-request counts (`apiCalls`) and `partial`/`error` status. |
 | `offload_stats` | Prints verified local telemetry from `metrics.jsonl`. |
@@ -153,9 +153,10 @@ All settings can be configured via `~/.gemini/antigravity/plugin_data/offload-wo
 | `OFFLOAD_PRESET` | Active preset override (`meta`, `openrouter`, `ollama`, or custom preset name). |
 | `OFFLOAD_BASE_URL` | Override `/v1` base URL (must be `https://`, or `http://` for `localhost`/`127.0.0.1`/`[::1]`). |
 | `OFFLOAD_MODEL` | Override model ID. |
-| `OFFLOAD_API_KEY` | Global API key override (takes precedence over provider-specific env vars and `config.json`). |
+| `OFFLOAD_API_KEY` | Global API key override for remote presets (never forwarded to `ollama`). |
 | `META_API_KEY` / `MODEL_API_KEY` | Fallback API key env vars for the `meta` preset. |
 | `OPENROUTER_API_KEY` | Fallback API key env var for the `openrouter` preset. |
+| `OFFLOAD_ALLOWED_ROOTS` | Optional OS-delimited (`:` on POSIX, `;` on Windows) list of allowed root directories restricting all disk reads and `git diff` repositories. |
 | `OFFLOAD_REASONING_EFFORT` | Reasoning effort (`auto`, `minimal`, `low`, `medium`, `high`, or `""`). Auto-falls back if an endpoint rejects `reasoning_effort`. |
 | `OFFLOAD_MAX_CONCURRENCY` | Parallel worker cap for `offload_batch` (`1`–`8`, default `4`). |
 | `OFFLOAD_MAX_INPUT_BYTES` | Override max input payload bytes per call (`8192`–`5000000`). |
@@ -164,9 +165,11 @@ All settings can be configured via `~/.gemini/antigravity/plugin_data/offload-wo
 
 ### Operations & Troubleshooting
 
-- **Lock reads to your workspaces:** Add `"allowedRoots": ["/path/to/projects"]` to `plugin_data/offload-worker/config.json`. Enforced across `offload_read`, `offload_log`, `offload_review` (both file and `git diff` modes), `offload_batch`, and `offload_draft`.
-- **Automatic `metrics.jsonl` rotation:** `metrics.jsonl` is read incrementally via an in-memory `mtime`+offset cache and automatically trims to the latest 4,000 rows once it exceeds 5,000 rows or 5 MB.
-- **Ollama context limits:** If a local model truncates or slows down, lower `maxInputBytes` for the `ollama` preset in `config.json` (or set `OFFLOAD_MAX_INPUT_BYTES=60000`).
+- **Lock reads to your workspaces:** Set **Allowed Roots** in **Offload Monitor → Settings**, set `OFFLOAD_ALLOWED_ROOTS`, or add `"allowedRoots": ["/path/to/projects"]` to `plugin_data/offload-worker/config.json`. Enforced across `offload_read`, `offload_log`, `offload_review` (both file and `git diff` modes), `offload_batch`, and `offload_draft`.
+- **Automatic `metrics.jsonl` rotation:** `metrics.jsonl` uses an inode-aware incremental cache with safe cross-process invalidation, re-reads fresh disk state before trimming to the latest 4,000 rows once it exceeds 5,000 rows or 5 MB, and memoizes monitor snapshots while pausing polling when the pane is hidden.
+- **CLI Flags:** `scripts/server.mjs` supports `--data-dir <dir>` and `--config <path>`; `scripts/benchmark.mjs` supports `--record` (persist benchmark calls to `metrics.jsonl`); `scripts/smoke-test.mjs` supports `--offline` (default) and `--live [dir]`.
+- **Recovering corrupt config:** If `config.json` has invalid JSON, a `0600` backup is written to `config.json.corrupt-<timestamp>` (automatically blocked by `isSecretPath`) before raising an error.
+- **Ollama context limits:** If a local model truncates or slows down, lower **Max Input (KB)** in Settings (or set `OFFLOAD_MAX_INPUT_BYTES=60000`).
 - **Offline verification (zero API keys, zero `npm install`):**
   ```bash
   npm test

@@ -20,13 +20,14 @@ offload-worker/
 ├── scripts/
 │   ├── core.mjs             # Public barrel re-exporting scripts/lib/*.mjs
 │   ├── lib/
-│   │   ├── config.mjs       # Presets, env vars, config persistence
-│   │   ├── security.mjs     # Secret-file blocking, redaction, URL & root guards
-│   │   ├── collector.mjs    # BFS file collector, OOM guard, file/diff citation verifier
-│   │   ├── client.mjs       # OpenAI-compatible HTTP client, retries, effort fallback
-│   │   ├── telemetry.mjs    # Incremental metrics.jsonl cache, rotation, sessions, rate usage
+│   │   ├── config.mjs       # Presets, env vars, config persistence (no network I/O)
+│   │   ├── setup.mjs        # Write-only API key save + live connection test
+│   │   ├── security.mjs     # Secret-file blocking, redaction, URL, delimiter & root guards
+│   │   ├── collector.mjs    # Async/sync BFS collector, brace globs, OOM guard, file/diff ref verifier
+│   │   ├── client.mjs       # OpenAI-compatible HTTP client, abort/cancel, retries, effort fallback
+│   │   ├── telemetry.mjs    # Inode-aware metrics.jsonl cache, safe rotation, memoized snapshots
 │   │   ├── tools.mjs        # Shared tool executor + 5 offload_* runners + stats
-│   │   └── benchmark.mjs    # Blind 4-gate self-benchmark
+│   │   └── benchmark.mjs    # Blind 4-gate self-benchmark + verdict scoring
 │   ├── server.mjs           # Zero-dep stdio JSON-RPC 2.0 MCP server + App UI bridge
 │   ├── setup-wizard.mjs     # Thin CLI setup wrapper calling saveApiKeyAndTest()
 │   ├── benchmark.mjs        # CLI entrypoint for the 4-gate self-benchmark

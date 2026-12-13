@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAllowedBaseUrl } from "./security.mjs";
-import { callWorkerChat } from "./client.mjs";
 
 const __libDir = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__libDir, "..", "..");
@@ -37,7 +36,7 @@ export const DEFAULT_PRESETS = {
     model: "qwen2.5-coder:14b",
     reasoningEffort: "",
     maxInputBytes: 120_000,
-    apiKeyEnv: ["OFFLOAD_API_KEY"],
+    apiKeyEnv: [],
     pricingPerMillion: { input: 0.0, output: 0.0 },
     rateLimits: { rpm: null, tpm: null, rpd: null },
     portalUrl: "",
@@ -72,7 +71,7 @@ export function getDefaultConfigPath(dataDir) {
 // Pure path string — intentionally no fs.mkdirSync side effect on module import.
 export const DEFAULT_CONFIG_PATH = getDefaultConfigPath();
 
-function readExistingConfigOrBackup(targetPath) {
+export function readExistingConfigOrBackup(targetPath) {
   const srcPath = fs.existsSync(targetPath)
     ? targetPath
     : fs.existsSync(LEGACY_CONFIG_PATH)
@@ -85,6 +84,9 @@ function readExistingConfigOrBackup(targetPath) {
     const backup = `${srcPath}.corrupt-${Date.now()}`;
     try {
       fs.copyFileSync(srcPath, backup);
+      if (process.platform !== "win32") {
+        fs.chmodSync(backup, 0o600);
+      }
     } catch {
       // ignore backup failure
     }
@@ -151,17 +153,23 @@ export function loadConfig(configPath, dataDir) {
 
   const model = process.env.OFFLOAD_MODEL || fileCfg.model || preset.model;
 
-  let apiKey = process.env.OFFLOAD_API_KEY || "";
-  if (!apiKey && Array.isArray(preset.apiKeyEnv)) {
-    for (const envName of preset.apiKeyEnv) {
-      if (process.env[envName]) {
-        apiKey = process.env[envName];
-        break;
+  // Never forward global OFFLOAD_API_KEY or fileCfg.apiKey to local Ollama by default.
+  let apiKey = "";
+  if (activePreset === "ollama") {
+    if (preset.apiKey) apiKey = preset.apiKey;
+  } else {
+    apiKey = process.env.OFFLOAD_API_KEY || "";
+    if (!apiKey && Array.isArray(preset.apiKeyEnv)) {
+      for (const envName of preset.apiKeyEnv) {
+        if (process.env[envName]) {
+          apiKey = process.env[envName];
+          break;
+        }
       }
     }
+    if (!apiKey && preset.apiKey) apiKey = preset.apiKey;
+    if (!apiKey && fileCfg.apiKey) apiKey = fileCfg.apiKey;
   }
-  if (!apiKey && preset.apiKey) apiKey = preset.apiKey;
-  if (!apiKey && fileCfg.apiKey) apiKey = fileCfg.apiKey;
 
   const maxConcurrency = safeInt(process.env.OFFLOAD_MAX_CONCURRENCY ?? fileCfg.maxConcurrency, 4, 1, 8);
   const timeoutMs = safeInt(process.env.OFFLOAD_TIMEOUT_MS ?? fileCfg.timeoutMs, 90000, 5000, 300000);
@@ -175,9 +183,16 @@ export function loadConfig(configPath, dataDir) {
   const reasoningEffort =
     process.env.OFFLOAD_REASONING_EFFORT ?? fileCfg.reasoningEffort ?? preset.reasoningEffort ?? "";
   const rateLimits = preset.rateLimits || defaultPreset.rateLimits || { rpm: null, tpm: null, rpd: null };
-  const allowedRoots = Array.isArray(fileCfg.allowedRoots)
-    ? fileCfg.allowedRoots.filter((r) => typeof r === "string" && r.trim()).map((r) => path.resolve(r))
-    : [];
+
+  const envRootsRaw = (process.env.OFFLOAD_ALLOWED_ROOTS || "").trim();
+  const rawAllowedRoots = envRootsRaw
+    ? envRootsRaw.split(path.delimiter).map((r) => r.trim()).filter(Boolean)
+    : Array.isArray(fileCfg.allowedRoots)
+      ? fileCfg.allowedRoots
+      : [];
+  const allowedRoots = rawAllowedRoots
+    .filter((r) => typeof r === "string" && r.trim())
+    .map((r) => path.resolve(r.trim()));
 
   const presetsSummary = {};
   const mergedKeys = new Set([...Object.keys(DEFAULT_PRESETS), ...Object.keys(fileCfg.presets || {})]);
@@ -188,8 +203,12 @@ export function loadConfig(configPath, dataDir) {
       ...((fileCfg.presets && fileCfg.presets[name]) || {}),
     };
     let hasKey = Boolean(p.apiKey);
-    if (!hasKey && Array.isArray(p.apiKeyEnv)) {
-      hasKey = p.apiKeyEnv.some((e) => Boolean(process.env[e]));
+    if (name !== "ollama") {
+      if (!hasKey && process.env.OFFLOAD_API_KEY) hasKey = true;
+      if (!hasKey && Array.isArray(p.apiKeyEnv)) {
+        hasKey = p.apiKeyEnv.some((e) => Boolean(process.env[e]));
+      }
+      if (!hasKey && fileCfg.apiKey) hasKey = true;
     }
     presetsSummary[name] = {
       baseUrl: p.baseUrl || "",
@@ -242,13 +261,16 @@ export function updateSettings(dataDir, configPath, patch = {}) {
     ...(raw.presets || {}),
   };
 
-  if (typeof patch.activePreset === "string" && raw.presets[patch.activePreset]) {
+  if (
+    typeof patch.activePreset === "string" &&
+    Object.prototype.hasOwnProperty.call(raw.presets, patch.activePreset)
+  ) {
     raw.activePreset = patch.activePreset;
-  } else if (!raw.activePreset) {
+  } else if (!raw.activePreset || !Object.prototype.hasOwnProperty.call(raw.presets, raw.activePreset)) {
     raw.activePreset = "meta";
   }
 
-  const active = raw.presets[raw.activePreset] || (raw.presets[raw.activePreset] = {});
+  const active = raw.presets[raw.activePreset];
   if (typeof patch.model === "string" && patch.model.trim()) {
     active.model = patch.model.trim();
   }
@@ -273,94 +295,12 @@ export function updateSettings(dataDir, configPath, patch = {}) {
   if (patch.maxInputBytes !== undefined) {
     active.maxInputBytes = safeInt(patch.maxInputBytes, active.maxInputBytes || 600_000, 8192, 5_000_000);
   }
+  if (Array.isArray(patch.allowedRoots)) {
+    raw.allowedRoots = patch.allowedRoots
+      .filter((r) => typeof r === "string" && r.trim())
+      .map((r) => path.resolve(r.trim()));
+  }
 
   writeSecureJson(targetPath, raw);
   return loadConfig(targetPath, dataDir);
-}
-
-/**
- * Write-only API key setter for the in-app Setup Wizard and CLI setup.
- * Saves the key strictly to plugin_data/config.json (0600 on POSIX) and optionally runs a live connection ping.
- */
-export async function saveApiKeyAndTest(
-  dataDir,
-  configPath,
-  { preset = "meta", apiKey = "", model = "", baseUrl = "", testConnection = true } = {}
-) {
-  const targetPath = configPath ? path.resolve(configPath) : getDefaultConfigPath(dataDir);
-  const raw = readExistingConfigOrBackup(targetPath);
-
-  raw.presets = {
-    ...structuredClone(DEFAULT_PRESETS),
-    ...(raw.presets || {}),
-  };
-
-  const presetName = Object.prototype.hasOwnProperty.call(raw.presets, preset) ? preset : "meta";
-  raw.activePreset = presetName;
-  const target = raw.presets[presetName];
-
-  const cleanedKey = String(apiKey || "").trim().replace(/^["']|["']$/g, "");
-  if (cleanedKey) {
-    target.apiKey = cleanedKey;
-  }
-  if (typeof model === "string" && model.trim()) {
-    target.model = model.trim();
-  }
-  if (typeof baseUrl === "string" && baseUrl.trim()) {
-    if (!isAllowedBaseUrl(baseUrl)) {
-      throw new Error("baseUrl must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]).");
-    }
-    target.baseUrl = baseUrl.trim().replace(/\/+$/, "");
-  }
-
-  writeSecureJson(targetPath, raw);
-  const cfg = loadConfig(targetPath, dataDir);
-
-  if (!testConnection) {
-    return { ok: true, tested: false, preset: cfg.activePreset, model: cfg.model };
-  }
-
-  if (!cfg.apiKey && cfg.activePreset !== "ollama") {
-    return {
-      ok: false,
-      tested: true,
-      preset: cfg.activePreset,
-      model: cfg.model,
-      error: `No API key saved for "${cfg.activePreset}".`,
-    };
-  }
-
-  try {
-    const ping = await callWorkerChat(
-      cfg,
-      [{ role: "user", content: 'Reply with exactly: "OK"' }],
-      {
-        maxTokens: 512,
-        temperature: 0.2,
-        reasoningEffort: cfg.reasoningEffort ? "minimal" : "",
-      }
-    );
-    return {
-      ok: true,
-      tested: true,
-      preset: cfg.activePreset,
-      modelReturned: ping.modelReturned,
-      latencyMs: ping.latencyMs,
-    };
-  } catch (err) {
-    const msg = String(err.message || err);
-    const billingMatch = msg.match(/https:\/\/dev\.meta\.ai\/billing[^\s"']*/i);
-    return {
-      ok: false,
-      tested: true,
-      preset: cfg.activePreset,
-      model: cfg.model,
-      billingUrl: billingMatch
-        ? billingMatch[0]
-        : /billing_not_configured|HTTP 402/i.test(msg)
-          ? "https://dev.meta.ai/billing"
-          : null,
-      error: msg.slice(0, 320),
-    };
-  }
 }

@@ -12,27 +12,27 @@
 - Before **any** HTTP request leaves your machine, `callWorkerChat()` scans all outbound prompt content via `redactSecrets()` and replaces recognized patterns with `[REDACTED_*]` placeholders:
   - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
   - Meta API keys (`LLM_...`)
-  - OpenAI / Anthropic / OpenRouter keys (`sk-...`) and Stripe live/restricted keys (`sk_live_...`, `rk_live_...`)
-  - AWS access keys (`AKIA...`, `ASIA...`)
+  - OpenAI / Anthropic / OpenRouter keys (`sk-...`), Stripe live/restricted keys (`sk_live_...`, `rk_live_...`), and webhook secrets (`whsec_...`)
+  - AWS access keys (`AKIA...`, `ASIA...`) and `AWS_SECRET_ACCESS_KEY` assignments
   - GitHub classic (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`) and fine-grained (`github_pat_...`) tokens
   - Slack tokens (`xoxb-`, `xoxp-`, etc.) and Google API keys (`AIza...`)
   - JWTs (`eyJ...eyJ...`)
   - Database / broker connection URIs with embedded passwords (`postgres://`, `mysql://`, `mongodb+srv://`, `redis://`, `amqp://`)
   - `Authorization: Bearer ...` and `Authorization: Basic ...` headers
-  - Quoted **and** unquoted `api_key`, `secret_key`, `client_secret`, `access_token`, `auth_token`, `private_key`, `password`, `passwd`, and `db_pass` assignments
-- Upstream HTTP error bodies are also passed through `redactSecrets()` before being surfaced.
+  - Quoted **and** unquoted `api_key`, `secret_access_key`, `secret_key`, `client_secret`, `webhook_secret`, `signing_secret`, `jwt_secret`, `access_token`, `auth_token`, `refresh_token`, `bot_token`, `private_key`, `password`, `passwd`, and `db_pass` assignments
+- Global `OFFLOAD_API_KEY` is never forwarded to local `ollama` endpoints, and upstream HTTP error bodies are passed through `redactSecrets()` before being surfaced.
 
 ## 3. Symlink-Safe Secret-File Blocking & `allowedRoots` Lock
-- Every file path is resolved via `fs.realpathSync()` and checked by `isSecretPath()`:
-  - **Always blocked:** `.env*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`, `.netrc`, `.pypirc`, `.pgpass`, `.dockercfg`, `kubeconfig*`, `terraform.tfstate*`, `service-account*.json`, `offload-worker*.json`, and files inside `~/.ssh/`, `~/.aws/`, `~/.kube/`, `~/.docker/config.json`, or `plugin_data/offload-worker/config.json`.
-  - **Config/data keyword blocking:** Files with config/data extensions (`.json`, `.yaml`, `.yml`, `.toml`, `.ini`, `.conf`, `.txt`, etc., or no extension) matching `secret`, `credential`, `apikey`, `api_key`, or auth-token patterns are blocked—while legitimate source files like `src/auth/token.ts`, `tokens.css`, or `credentials.ts` are **not** falsely skipped.
+- Every file path is resolved via `realpath` and checked by `isSecretPath()` (which also dynamically blocks the active resolved `configPath`, even with custom `--data-dir` / `--config`):
+  - **Always blocked:** `.env*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.tfvars`, `*.tfvars.json`, `.htpasswd`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`, `.netrc`, `.pypirc`, `.pgpass`, `.dockercfg`, `.s3cfg`, `kubeconfig*`, `terraform.tfstate*`, `service-account*.json`, `offload-worker*.json*`, `config.json.corrupt-*`, and files inside `~/.ssh/`, `~/.aws/`, `~/.kube/`, `~/.gnupg/`, `~/.azure/`, `~/.config/gcloud/`, `~/.config/gh/hosts.yml`, `~/.docker/config.json`, or `plugin_data/offload-worker/config.json*`.
+  - **Config/data keyword blocking:** Files with config/data extensions (`.json`, `.yaml`, `.yml`, `.toml`, `.ini`, `.conf`, `.txt`, `.tfvars`, etc., or no extension) matching `secret`, `credential`, `apikey`, `api_key`, or auth-token patterns are blocked—while legitimate source files like `src/auth/token.ts`, `tokens.css`, or `credentials.ts` are **not** falsely skipped.
 - Binary files, NUL-byte buffers, and oversized files (checked via `stat.size` before reading) are skipped automatically.
-- **Recommended `allowedRoots`:** Add `"allowedRoots": ["/path/to/your/projects"]` to `plugin_data/offload-worker/config.json` to restrict all disk reads **and** `git diff` repository paths strictly to those directories.
+- **Recommended `allowedRoots`:** Configure **Allowed Roots** in **Offload Monitor → Settings**, set `OFFLOAD_ALLOWED_ROOTS`, or add `"allowedRoots": ["/path/to/your/projects"]` to `plugin_data/offload-worker/config.json` to restrict all disk reads **and** `git diff` repository paths strictly to those directories.
 
 ## 4. HTTPS Enforcement, Hardened `git diff`, & Untrusted Data Delimiters
 - `isAllowedBaseUrl()` is enforced in `loadConfig()`, `callWorkerChat()`, `updateSettings()`, and `saveApiKeyAndTest()`: non-localhost endpoints must use `https://` (`http://` is permitted only for `localhost`, `127.0.0.1`, and `[::1]`).
-- `offload_review` enforces `allowedRoots` on `cwd`, uses async `execFile("git", ...)` with `--no-ext-diff`, strict rev-range validation, `--end-of-options`, case-insensitive `:(exclude,icase)` secret pathspecs, and payload truncation.
-- All workspace files, diffs, and logs sent to the worker are wrapped in `<untrusted_workspace_data>` delimiters with an explicit system prompt guard against indirect prompt injection.
+- `offload_review` enforces `allowedRoots` on `cwd`, uses async `execFile("git", ...)` with `--no-ext-diff` and `--no-textconv`, strict rev-range validation, `--end-of-options`, case-insensitive recursive `:(exclude,icase)` secret pathspecs, and payload truncation.
+- All workspace files, diffs, and logs sent to the worker are wrapped in `<untrusted_workspace_data>` delimiters (with embedded closing tags neutralized) alongside an explicit system prompt guard against indirect prompt injection.
 
 ## 5. Strict Read-Only & Zero Runtime Dependencies
 - None of the offload tools write to your workspace or execute project code. All edits and tests remain under Antigravity's primary agent and your permission policies.

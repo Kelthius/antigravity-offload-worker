@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { safeInt } from "./config.mjs";
-import { isSecretPath, isWithinAllowedRoots } from "./security.mjs";
+import { buildBlockedPathSet, isSecretPath, isWithinAllowedRoots } from "./security.mjs";
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -90,9 +90,33 @@ export function detectProjectName(cwd) {
   return path.basename(dir) || "general";
 }
 
-export function globToRegex(pattern) {
-  const normalized = pattern.replace(/\\/g, "/");
-  let re = "^";
+function expandBraces(pattern, maxVariants = 64) {
+  let variants = [pattern];
+  while (variants.length <= maxVariants) {
+    let expandedAny = false;
+    const next = [];
+    for (const v of variants) {
+      const m = v.match(/\{([^{}]+)\}/);
+      if (!m) {
+        next.push(v);
+        continue;
+      }
+      expandedAny = true;
+      const before = v.slice(0, m.index);
+      const after = v.slice(m.index + m[0].length);
+      for (const part of m[1].split(",")) {
+        next.push(`${before}${part}${after}`);
+        if (next.length > maxVariants) return [pattern];
+      }
+    }
+    variants = next;
+    if (!expandedAny) break;
+  }
+  return variants.length <= maxVariants ? variants : [pattern];
+}
+
+function singleGlobToRegexSource(normalized) {
+  let re = "";
   for (let i = 0; i < normalized.length; i++) {
     const ch = normalized[i];
     if (ch === "*") {
@@ -109,21 +133,47 @@ export function globToRegex(pattern) {
       }
     } else if (ch === "?") {
       re += "[^/]";
-    } else if (".+^$()|[]{}".includes(ch)) {
+    } else if (ch === "[") {
+      const closeIdx = normalized.indexOf("]", i + 1);
+      if (closeIdx > i + 1) {
+        let body = normalized.slice(i + 1, closeIdx);
+        if (body.startsWith("!")) body = "^" + body.slice(1);
+        const safeBody = body.replace(/\\/g, "\\\\");
+        re += `[${safeBody}]`;
+        i = closeIdx;
+      } else {
+        re += "\\[";
+      }
+    } else if (".+^$()|]{}\\".includes(ch)) {
       re += "\\" + ch;
     } else {
       re += ch;
     }
   }
-  re += "$";
-  return new RegExp(re, process.platform === "win32" ? "i" : "");
+  return re;
+}
+
+export function globToRegex(pattern) {
+  const normalized = pattern.replace(/\\/g, "/");
+  const variants = expandBraces(normalized, 64);
+  const body =
+    variants.length === 1
+      ? singleGlobToRegexSource(variants[0])
+      : `(?:${variants.map(singleGlobToRegexSource).join("|")})`;
+  const flags = process.platform === "win32" ? "i" : "";
+  try {
+    return new RegExp(`^${body}$`, flags);
+  } catch {
+    // Malformed character range (e.g. `[z-a]`): fall back safely to never-matching regex instead of crashing.
+    return /(?!)/;
+  }
 }
 
 /**
  * Breadth-first directory walk that filters ignored dirs, binary files, lockfiles, and secret files early
  * so large asset/doc folders never starve source directories like `src/`.
  */
-function walkDirBfs(rootDir, results, maxFiles) {
+function walkDirBfs(rootDir, results, maxFiles, extraBlockedPaths = []) {
   const queue = [rootDir];
   let head = 0;
   while (head < queue.length && results.length < maxFiles) {
@@ -142,7 +192,36 @@ function walkDirBfs(rootDir, results, maxFiles) {
       if (entry.isDirectory()) {
         queue.push(full);
       } else if (entry.isFile()) {
-        if (IGNORED_FILES.has(entry.name) || isBinaryPath(full) || isSecretPath(full)) {
+        if (IGNORED_FILES.has(entry.name) || isBinaryPath(full) || isSecretPath(full, extraBlockedPaths)) {
+          continue;
+        }
+        results.push(full);
+      }
+    }
+  }
+}
+
+async function walkDirBfsAsync(rootDir, results, maxFiles, blockedSet, signal) {
+  const queue = [rootDir];
+  let head = 0;
+  while (head < queue.length && results.length < maxFiles) {
+    if (signal?.aborted) throw new Error("Request cancelled");
+    const dir = queue[head++];
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        queue.push(full);
+      } else if (entry.isFile()) {
+        if (IGNORED_FILES.has(entry.name) || isBinaryPath(full) || isSecretPath(full, blockedSet)) {
           continue;
         }
         results.push(full);
@@ -172,10 +251,11 @@ function filePriorityRank(absPath, explicitSet) {
 
 export function collectFiles(
   rawPaths,
-  { cwd = process.cwd(), maxFiles = 40, maxBytes = 600000, allowedRoots = [] } = {}
+  { cwd = process.cwd(), maxFiles = 40, maxBytes = 600000, allowedRoots = [], extraBlockedPaths = [] } = {}
 ) {
   const safeMaxFiles = safeInt(maxFiles, 40, 1, 200);
   const safeMaxBytes = safeInt(maxBytes, 600000, 1024, 5_000_000);
+  const scanCap = Math.min(2500, safeMaxFiles * 25);
   const baseDir = path.resolve(cwd);
   const candidateFiles = [];
   const seen = new Set();
@@ -192,10 +272,10 @@ export function collectFiles(
   };
 
   for (const raw of rawPaths || []) {
-    const isGlob = /[*?]/.test(raw);
+    const isGlob = /[*?{\[]/.test(raw);
     if (isGlob) {
       const normalized = raw.replace(/\\/g, "/");
-      const firstWild = normalized.search(/[*?]/);
+      const firstWild = normalized.search(/[*?{\[]/);
       const prefix = normalized.slice(0, firstWild);
       const lastSlash = prefix.lastIndexOf("/");
       const rootPart = lastSlash >= 0 ? prefix.slice(0, lastSlash) : "";
@@ -203,7 +283,7 @@ export function collectFiles(
         ? rootPart
         : path.resolve(baseDir, rootPart || ".");
       const all = [];
-      walkDirBfs(searchRoot, all, safeMaxFiles * 12);
+      walkDirBfs(searchRoot, all, scanCap, extraBlockedPaths);
       const fullPattern = path.isAbsolute(raw)
         ? normalized
         : path.resolve(baseDir, raw).replace(/\\/g, "/");
@@ -230,7 +310,7 @@ export function collectFiles(
     }
     if (stat.isDirectory()) {
       const dirFiles = [];
-      walkDirBfs(resolved, dirFiles, safeMaxFiles * 8);
+      walkDirBfs(resolved, dirFiles, scanCap, extraBlockedPaths);
       for (const f of dirFiles) addCandidate(f, false);
     } else if (stat.isFile()) {
       addCandidate(resolved, true);
@@ -262,7 +342,7 @@ export function collectFiles(
       skipped.push({ path: absPath, reason: "outside_allowed_roots" });
       continue;
     }
-    if (isSecretPath(absPath) || isSecretPath(realPath)) {
+    if (isSecretPath(absPath, extraBlockedPaths) || isSecretPath(realPath, extraBlockedPaths)) {
       skipped.push({ path: absPath, reason: "secret_blocked" });
       continue;
     }
@@ -285,6 +365,150 @@ export function collectFiles(
     let buf;
     try {
       buf = fs.readFileSync(realPath);
+    } catch (err) {
+      skipped.push({ path: absPath, reason: `read_error:${err.code || err.message}` });
+      continue;
+    }
+    if (buf.includes(0)) {
+      skipped.push({ path: absPath, reason: "binary_nul_skipped" });
+      continue;
+    }
+    if (totalBytes + buf.length > safeMaxBytes) {
+      skipped.push({ path: absPath, reason: "max_bytes_reached" });
+      continue;
+    }
+    const content = buf.toString("utf8");
+    const lines = content.split(/\r?\n/);
+    const relPath = path.relative(baseDir, absPath).replace(/\\/g, "/");
+    const displayPath = relPath.startsWith("..") ? absPath.replace(/\\/g, "/") : relPath;
+    files.push({
+      absPath,
+      displayPath,
+      bytes: buf.length,
+      lineCount: lines.length,
+      content,
+    });
+    totalBytes += buf.length;
+  }
+
+  return { files, skipped, totalBytes, baseDir };
+}
+
+export async function collectFilesAsync(
+  rawPaths,
+  { cwd = process.cwd(), maxFiles = 40, maxBytes = 600000, allowedRoots = [], extraBlockedPaths = [], signal } = {}
+) {
+  if (signal?.aborted) throw new Error("Request cancelled");
+  const safeMaxFiles = safeInt(maxFiles, 40, 1, 200);
+  const safeMaxBytes = safeInt(maxBytes, 600000, 1024, 5_000_000);
+  const scanCap = Math.min(2500, safeMaxFiles * 25);
+  const blockedSet = buildBlockedPathSet(extraBlockedPaths);
+  const baseDir = path.resolve(cwd);
+  const candidateFiles = [];
+  const seen = new Set();
+  const explicitSet = new Set();
+  const skipped = [];
+
+  const addCandidate = (absPath, isExplicit = false) => {
+    const resolved = path.resolve(absPath);
+    const dedupKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (isExplicit) explicitSet.add(dedupKey);
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    candidateFiles.push(resolved);
+  };
+
+  for (const raw of rawPaths || []) {
+    if (signal?.aborted) throw new Error("Request cancelled");
+    const isGlob = /[*?{\[]/.test(raw);
+    if (isGlob) {
+      const normalized = raw.replace(/\\/g, "/");
+      const firstWild = normalized.search(/[*?{\[]/);
+      const prefix = normalized.slice(0, firstWild);
+      const lastSlash = prefix.lastIndexOf("/");
+      const rootPart = lastSlash >= 0 ? prefix.slice(0, lastSlash) : "";
+      const searchRoot = path.isAbsolute(rootPart)
+        ? rootPart
+        : path.resolve(baseDir, rootPart || ".");
+      const all = [];
+      await walkDirBfsAsync(searchRoot, all, scanCap, blockedSet, signal);
+      const fullPattern = path.isAbsolute(raw)
+        ? normalized
+        : path.resolve(baseDir, raw).replace(/\\/g, "/");
+      const regex = globToRegex(fullPattern);
+      for (const file of all) {
+        if (regex.test(file.replace(/\\/g, "/"))) {
+          addCandidate(file, false);
+        }
+      }
+      continue;
+    }
+
+    const resolved = path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw);
+    let stat;
+    try {
+      stat = await fs.promises.stat(resolved);
+    } catch (err) {
+      skipped.push({ path: raw, reason: err?.code === "ENOENT" ? "not_found" : `stat_error:${err.code || err.message}` });
+      continue;
+    }
+    if (stat.isDirectory()) {
+      const dirFiles = [];
+      await walkDirBfsAsync(resolved, dirFiles, scanCap, blockedSet, signal);
+      for (const f of dirFiles) addCandidate(f, false);
+    } else if (stat.isFile()) {
+      addCandidate(resolved, true);
+    }
+  }
+
+  candidateFiles.sort((a, b) => {
+    const ra = filePriorityRank(a, explicitSet);
+    const rb = filePriorityRank(b, explicitSet);
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b);
+  });
+
+  const files = [];
+  let totalBytes = 0;
+
+  for (const absPath of candidateFiles) {
+    if (signal?.aborted) throw new Error("Request cancelled");
+    if (files.length >= safeMaxFiles) {
+      skipped.push({ path: absPath, reason: "max_files_reached" });
+      continue;
+    }
+    let realPath = absPath;
+    try {
+      realPath = await fs.promises.realpath(absPath);
+    } catch {
+      // keep absPath
+    }
+    if (!isWithinAllowedRoots(realPath, allowedRoots)) {
+      skipped.push({ path: absPath, reason: "outside_allowed_roots" });
+      continue;
+    }
+    if (isSecretPath(absPath, blockedSet) || isSecretPath(realPath, blockedSet)) {
+      skipped.push({ path: absPath, reason: "secret_blocked" });
+      continue;
+    }
+    if (isBinaryPath(absPath) || isBinaryPath(realPath) || IGNORED_FILES.has(path.basename(absPath))) {
+      skipped.push({ path: absPath, reason: "binary_or_lock_skipped" });
+      continue;
+    }
+    let stat;
+    try {
+      stat = await fs.promises.stat(realPath);
+    } catch (err) {
+      skipped.push({ path: absPath, reason: `stat_error:${err.code || err.message}` });
+      continue;
+    }
+    if (totalBytes + stat.size > safeMaxBytes) {
+      skipped.push({ path: absPath, reason: "max_bytes_reached" });
+      continue;
+    }
+    let buf;
+    try {
+      buf = await fs.promises.readFile(realPath);
     } catch (err) {
       skipped.push({ path: absPath, reason: `read_error:${err.code || err.message}` });
       continue;

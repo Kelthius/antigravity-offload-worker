@@ -1,7 +1,7 @@
 {
   "name": "offload-worker",
   "displayName": "Offload Worker",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "logo": "assets/logo.svg",
   "description": "Zero-dependency, provider-agnostic MCP worker (Meta Muse Ember 1.1, OpenRouter, Ollama, or any OpenAI-compatible API) with outbound secret redaction, local file/diff citation verification, live Offload Monitor side-pane UI, and a blind 4-gate self-benchmark.",
   "suggestedPrompts": [

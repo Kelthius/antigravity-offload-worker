@@ -12,8 +12,9 @@ export {
   loadConfig,
   writeSecureJson,
   updateSettings,
-  saveApiKeyAndTest,
 } from "./lib/config.mjs";
+
+export { saveApiKeyAndTest } from "./lib/setup.mjs";
 
 export {
   GIT_SECRET_EXCLUDES,
@@ -22,6 +23,7 @@ export {
   wrapUntrustedContent,
   redactSecrets,
   isSecretPath,
+  isHostnameMatch,
   isAllowedBaseUrl,
   isWithinAllowedRoots,
 } from "./lib/security.mjs";
@@ -32,6 +34,7 @@ export {
   detectProjectName,
   globToRegex,
   collectFiles,
+  collectFilesAsync,
   formatNumberedFiles,
   verifyCitations,
 } from "./lib/collector.mjs";
@@ -67,4 +70,8 @@ export {
   runOffloadStats,
 } from "./lib/tools.mjs";
 
-export { runSelfBenchmark } from "./lib/benchmark.mjs";
+export {
+  evaluateBenchmarkReview,
+  computeBenchmarkVerdict,
+  runSelfBenchmark,
+} from "./lib/benchmark.mjs";

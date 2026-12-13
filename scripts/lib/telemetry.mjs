@@ -11,8 +11,11 @@ const KEEP_METRICS_ROWS = 4000;
 const MAX_METRICS_BYTES = 5 * 1024 * 1024;
 
 // Incremental in-memory cache for metrics.jsonl keyed by resolved path.
-// Eliminates redundant full-file reads and JSON.parse loops on 1.5s monitor polls.
+// Tracks inode + size + mtimeMs so cross-process appends/rotations never corrupt or drop rows.
 const metricsCache = new Map();
+
+// Memoized monitor aggregations keyed by metrics version + active session + lastN.
+const snapshotAggCache = new Map();
 
 // Active jobs started by THIS process (for clean SIGINT/SIGTERM teardown).
 const localJobs = new Map();
@@ -233,23 +236,32 @@ export function readMetricsRows(dataDir) {
   }
 
   const cached = metricsCache.get(metricsPath);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+  const sameInode = cached && cached.ino === stat.ino;
+  if (sameInode && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
     return cached.rows;
   }
 
-  // Incremental tail read when file only grew
-  if (cached && stat.size > cached.size) {
-    const delta = stat.size - cached.size;
+  // Incremental tail read ONLY when same inode, file strictly grew, and tail fingerprint matches
+  // (protects against in-place truncate + re-append past the old cached offset).
+  if (sameInode && stat.size > cached.size && cached.tailSig) {
+    const sigLen = cached.tailSig.length;
+    const checkStart = Math.max(0, cached.size - sigLen);
+    const readLen = stat.size - checkStart;
     const fd = fs.openSync(metricsPath, "r");
     try {
-      const buf = Buffer.alloc(delta);
-      fs.readSync(fd, buf, 0, delta, cached.size);
-      const text = buf.toString("utf8");
-      if (text.endsWith("\n")) {
-        parseJsonlChunk(text, cached.rows);
-        cached.size = stat.size;
-        cached.mtimeMs = stat.mtimeMs;
-        return cached.rows;
+      const buf = Buffer.alloc(readLen);
+      fs.readSync(fd, buf, 0, readLen, checkStart);
+      const prefix = buf.subarray(0, cached.size - checkStart);
+      if (prefix.equals(cached.tailSig)) {
+        const deltaBuf = buf.subarray(cached.size - checkStart);
+        const text = deltaBuf.toString("utf8");
+        if (text.endsWith("\n")) {
+          parseJsonlChunk(text, cached.rows);
+          cached.size = stat.size;
+          cached.mtimeMs = stat.mtimeMs;
+          cached.tailSig = buf.subarray(Math.max(0, buf.length - 64));
+          return cached.rows;
+        }
       }
     } catch {
       // fall back to full read
@@ -258,9 +270,11 @@ export function readMetricsRows(dataDir) {
     }
   }
 
+  const fullBuf = fs.readFileSync(metricsPath);
   const rows = [];
-  parseJsonlChunk(fs.readFileSync(metricsPath, "utf8"), rows);
-  metricsCache.set(metricsPath, { size: stat.size, mtimeMs: stat.mtimeMs, rows });
+  parseJsonlChunk(fullBuf.toString("utf8"), rows);
+  const tailSig = fullBuf.subarray(Math.max(0, fullBuf.length - 64));
+  metricsCache.set(metricsPath, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, tailSig, rows });
   return rows;
 }
 
@@ -272,16 +286,29 @@ function rotateMetricsIfNeeded(metricsPath) {
     const tooManyRows = cached && cached.rows.length > MAX_METRICS_ROWS;
     if (!tooLarge && !tooManyRows) return;
 
-    const rows = cached ? cached.rows : [];
-    if (!cached) {
-      parseJsonlChunk(fs.readFileSync(metricsPath, "utf8"), rows);
-    }
+    // Always re-read fresh rows from disk before truncating so rows appended by other processes are never lost.
+    const rawBuf = fs.readFileSync(metricsPath);
+    const rows = [];
+    parseJsonlChunk(rawBuf.toString("utf8"), rows);
     if (rows.length <= KEEP_METRICS_ROWS && !tooLarge) return;
 
     const kept = rows.slice(-KEEP_METRICS_ROWS);
-    const tmp = `${metricsPath}.${process.pid}.rotate.tmp`;
+    const tmp = `${metricsPath}.${process.pid}.${crypto.randomUUID().slice(0, 6)}.rotate.tmp`;
     const body = kept.map((r) => JSON.stringify(r)).join("\n") + (kept.length ? "\n" : "");
     fs.writeFileSync(tmp, body, "utf8");
+
+    // Re-check file size right before swapping; if another process appended mid-rotation, abort swap to avoid losing rows.
+    const preSwapStat = fs.statSync(metricsPath);
+    if (preSwapStat.size !== rawBuf.length || preSwapStat.ino !== stat.ino) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      metricsCache.delete(metricsPath);
+      return;
+    }
+
     try {
       fs.renameSync(tmp, metricsPath);
     } catch {
@@ -293,7 +320,14 @@ function rotateMetricsIfNeeded(metricsPath) {
       }
     }
     const newStat = fs.statSync(metricsPath);
-    metricsCache.set(metricsPath, { size: newStat.size, mtimeMs: newStat.mtimeMs, rows: kept });
+    const bodyBuf = Buffer.from(body, "utf8");
+    metricsCache.set(metricsPath, {
+      ino: newStat.ino,
+      size: newStat.size,
+      mtimeMs: newStat.mtimeMs,
+      tailSig: bodyBuf.subarray(Math.max(0, bodyBuf.length - 64)),
+      rows: kept,
+    });
   } catch {
     // ignore rotation failures
   }
@@ -305,6 +339,7 @@ export function clearMetrics(dataDir) {
     fs.writeFileSync(metricsPath, "", "utf8");
   }
   metricsCache.delete(metricsPath);
+  snapshotAggCache.delete(metricsPath);
   return { cleared: true, metricsPath };
 }
 
@@ -321,18 +356,28 @@ export function recordMetric(dataDir, entry) {
   try {
     const metricsPath = getMetricsPath(dataDir);
     const line = JSON.stringify(record) + "\n";
-    fs.appendFileSync(metricsPath, line, "utf8");
+    const lineBuf = Buffer.from(line, "utf8");
     const cached = metricsCache.get(metricsPath);
+    const prevSize = cached ? cached.size : -1;
+    fs.appendFileSync(metricsPath, line, "utf8");
     if (cached) {
-      cached.rows.push(record);
       try {
         const st = fs.statSync(metricsPath);
-        cached.size = st.size;
-        cached.mtimeMs = st.mtimeMs;
+        // Only fast-update cache if no other process wrote between our last read and this append.
+        if (st.ino === cached.ino && st.size === prevSize + lineBuf.length) {
+          cached.rows.push(record);
+          cached.size = st.size;
+          cached.mtimeMs = st.mtimeMs;
+          const combined = cached.tailSig ? Buffer.concat([cached.tailSig, lineBuf]) : lineBuf;
+          cached.tailSig = combined.subarray(Math.max(0, combined.length - 64));
+        } else {
+          metricsCache.delete(metricsPath);
+        }
       } catch {
         metricsCache.delete(metricsPath);
       }
     }
+    snapshotAggCache.delete(metricsPath);
     rotateMetricsIfNeeded(metricsPath);
   } catch (err) {
     process.stderr.write(`[offload-worker] Failed to write metric: ${err.message}\n`);
@@ -346,7 +391,7 @@ export function estimateCostUsd(cfg, promptTokens, completionTokens) {
   return Number((inCost + outCost).toFixed(6));
 }
 
-export function aggregateRows(rows, activePreset = "") {
+export function aggregateRows(rows) {
   let totalRaw = 0;
   let totalReturned = 0;
   let totalCompletion = 0;
@@ -357,8 +402,6 @@ export function aggregateRows(rows, activePreset = "") {
   let errorCount = 0;
   let redactionsTotal = 0;
   let totalApiCalls = 0;
-  let metaRaw = 0;
-  let metaCompletion = 0;
   const byToolMap = new Map();
   const modelsMap = new Map();
 
@@ -381,11 +424,6 @@ export function aggregateRows(rows, activePreset = "") {
     citationsTotal += Number(r.citationsTotal || 0);
     citationsVerified += Number(r.citationsVerified || 0);
     totalCostUsd += Number(r.estimatedCostUsd || 0);
-
-    if (r.preset === "meta") {
-      metaRaw += raw;
-      metaCompletion += comp;
-    }
 
     const model = r.modelReturned || r.modelRequested || "unknown";
     if (!isErr) modelsMap.set(model, (modelsMap.get(model) || 0) + 1);
@@ -434,12 +472,6 @@ export function aggregateRows(rows, activePreset = "") {
   const citationAccuracyPct =
     citationsTotal > 0 ? Number(((citationsVerified / citationsTotal) * 100).toFixed(1)) : null;
 
-  // Only show Meta's post-promo estimate when Meta preset calls exist or Meta is active
-  const postPromoEstimateUsd =
-    metaRaw > 0 || activePreset === "meta"
-      ? Number(((metaRaw / 1_000_000) * 0.07 + (metaCompletion / 1_000_000) * 0.35).toFixed(4))
-      : null;
-
   return {
     totals: {
       totalCalls: rows.length,
@@ -456,14 +488,13 @@ export function aggregateRows(rows, activePreset = "") {
       citationsTotal,
       citationAccuracyPct,
       estimatedCostUsd: Number(totalCostUsd.toFixed(6)),
-      postPromoEstimateUsd,
       models: Object.fromEntries(modelsMap),
     },
     byTool,
   };
 }
 
-function buildProjectMap(rows, activePreset, lastN) {
+function buildProjectMap(rows, lastN) {
   const grouped = new Map();
   for (const r of rows) {
     const p = r.project || "earlier";
@@ -472,7 +503,7 @@ function buildProjectMap(rows, activePreset, lastN) {
   }
   const out = {};
   for (const [proj, pRows] of grouped.entries()) {
-    const agg = aggregateRows(pRows, activePreset);
+    const agg = aggregateRows(pRows);
     out[proj] = {
       totals: agg.totals,
       byTool: agg.byTool,
@@ -482,7 +513,7 @@ function buildProjectMap(rows, activePreset, lastN) {
   return out;
 }
 
-function buildSessions(rows, activeSessionId, activePreset) {
+function buildSessions(rows, activeSessionId) {
   const SESSION_GAP_MS = 30 * 60 * 1000;
   const groups = [];
   const byId = new Map();
@@ -533,7 +564,7 @@ function buildSessions(rows, activeSessionId, activePreset) {
 
   return groups
     .map((g) => {
-      const agg = aggregateRows(g.rows, activePreset);
+      const agg = aggregateRows(g.rows);
       return {
         id: g.id,
         isCurrent: g.id === activeSessionId,
@@ -543,7 +574,7 @@ function buildSessions(rows, activeSessionId, activePreset) {
         endedAt: g.endedAt,
         totals: agg.totals,
         byTool: agg.byTool,
-        byProject: buildProjectMap(g.rows, activePreset, 30),
+        byProject: buildProjectMap(g.rows, 20),
         recent: g.rows.slice(-30).reverse(),
       };
     })
@@ -589,12 +620,30 @@ export function getMonitorSnapshot(dataDir, configPath, lastN = 60) {
   const cfg = loadConfig(configPath, dataDir);
   const activeJobs = readActiveJobs(dataDir);
   const activeSession = getActiveSessionState(dataDir);
+  const metricsPath = getMetricsPath(dataDir);
   const rows = readMetricsRows(dataDir);
+  const mCache = metricsCache.get(metricsPath);
+  const aggKey = `${mCache?.ino || 0}:${mCache?.size || 0}:${mCache?.mtimeMs || 0}:${activeSession.id}:${lastN}`;
 
-  const allAgg = aggregateRows(rows, cfg.activePreset);
-  const sessions = buildSessions(rows, activeSession.id, cfg.activePreset);
-  const byProject = buildProjectMap(rows, cfg.activePreset, lastN);
+  let computed = snapshotAggCache.get(metricsPath);
+  if (!computed || computed.key !== aggKey) {
+    const allAgg = aggregateRows(rows);
+    const sessions = buildSessions(rows, activeSession.id);
+    const byProject = buildProjectMap(rows, lastN);
+    const projectSet = new Set();
+    for (const r of rows) projectSet.add(r.project || "earlier");
+    computed = {
+      key: aggKey,
+      allAgg,
+      sessions,
+      byProject,
+      baseProjects: [...projectSet],
+      recent: rows.slice(-lastN).reverse(),
+    };
+    snapshotAggCache.set(metricsPath, computed);
+  }
 
+  const { allAgg, sessions, byProject, baseProjects, recent } = computed;
   const currentSession = sessions.find((s) => s.id === activeSession.id) || {
     id: activeSession.id,
     isCurrent: true,
@@ -602,14 +651,13 @@ export function getMonitorSnapshot(dataDir, configPath, lastN = 60) {
     projects: [],
     startedAt: activeSession.createdAt,
     endedAt: activeSession.createdAt,
-    totals: aggregateRows([], cfg.activePreset).totals,
+    totals: aggregateRows([]).totals,
     byTool: [],
     byProject: {},
     recent: [],
   };
 
-  const projectSet = new Set();
-  for (const r of rows) projectSet.add(r.project || "earlier");
+  const projectSet = new Set(baseProjects);
   for (const j of activeJobs) if (j.project) projectSet.add(j.project);
 
   return {
@@ -624,6 +672,7 @@ export function getMonitorSnapshot(dataDir, configPath, lastN = 60) {
       maxConcurrency: cfg.maxConcurrency,
       maxInputBytes: cfg.maxInputBytes,
       timeoutMs: cfg.timeoutMs,
+      allowedRoots: cfg.allowedRoots,
       apiKeyConfigured: cfg.apiKeyConfigured,
       configPath: cfg.configPath,
       presets: cfg.presetsSummary,
@@ -636,11 +685,11 @@ export function getMonitorSnapshot(dataDir, configPath, lastN = 60) {
     totals: allAgg.totals,
     byTool: allAgg.byTool,
     byProject,
-    recent: rows.slice(-lastN).reverse(),
+    recent,
   };
 }
 
-export function readStats(dataDir, lastN = 20, activePreset = "") {
+export function readStats(dataDir, lastN = 20) {
   const metricsPath = getMetricsPath(dataDir);
   const rows = readMetricsRows(dataDir);
   if (rows.length === 0) {
@@ -652,7 +701,7 @@ export function readStats(dataDir, lastN = 20, activePreset = "") {
       recent: [],
     };
   }
-  const { totals, byTool } = aggregateRows(rows, activePreset);
+  const { totals, byTool } = aggregateRows(rows);
   return {
     metricsPath,
     totalCalls: totals.totalCalls,
@@ -670,7 +719,6 @@ export function readStats(dataDir, lastN = 20, activePreset = "") {
     citationAccuracyPct:
       totals.citationAccuracyPct !== null ? totals.citationAccuracyPct.toFixed(1) : "n/a",
     estimatedCostUsd: totals.estimatedCostUsd,
-    postPromoEstimateUsd: totals.postPromoEstimateUsd,
     tokensSaved: totals.tokensSaved,
     recent: rows.slice(-lastN),
   };

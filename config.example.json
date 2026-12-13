@@ -28,7 +28,7 @@
       "reasoningEffort": "",
       "maxInputBytes": 120000,
       "apiKey": "",
-      "apiKeyEnv": ["OFFLOAD_API_KEY"],
+      "apiKeyEnv": [],
       "pricingPerMillion": { "input": 0.0, "output": 0.0 }
     }
   }

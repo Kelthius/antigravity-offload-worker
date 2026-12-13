@@ -1,4 +1,4 @@
-import { isAllowedBaseUrl, redactSecrets } from "./security.mjs";
+import { isAllowedBaseUrl, isHostnameMatch, redactSecrets } from "./security.mjs";
 import { resolveReasoningEffort } from "./config.mjs";
 
 function parseRetryAfterMs(headerVal) {
@@ -22,18 +22,46 @@ function backoffDelayMs(attempt, retryAfterHeader) {
   return base + jitter;
 }
 
+function sleepAbortable(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Request cancelled"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new Error("Request cancelled"));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function makeNonRetryableError(message) {
+  const err = new Error(message);
+  err.retryable = false;
+  return err;
+}
+
 export async function callWorkerChat(
   cfg,
   messages,
-  { maxTokens = 16384, temperature = 0.2, reasoningEffort, toolName = "" } = {}
+  { maxTokens = 16384, temperature = 0.2, reasoningEffort, toolName = "", signal } = {}
 ) {
+  if (signal?.aborted) {
+    throw makeNonRetryableError("Request cancelled");
+  }
   if (!isAllowedBaseUrl(cfg.baseUrl)) {
-    throw new Error(
+    throw makeNonRetryableError(
       `Blocked disallowed baseUrl "${cfg.baseUrl}": must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]).`
     );
   }
   if (!cfg.apiKey && cfg.activePreset !== "ollama") {
-    throw new Error(
+    throw makeNonRetryableError(
       `Missing API key for preset "${cfg.activePreset}". Configure it in Offload Monitor -> Setup Wizard (or ${cfg.configPath}).`
     );
   }
@@ -54,7 +82,7 @@ export async function callWorkerChat(
   if (cfg.apiKey) {
     headers.Authorization = `Bearer ${cfg.apiKey}`;
   }
-  if (cfg.baseUrl.includes("openrouter.ai")) {
+  if (isHostnameMatch(cfg.baseUrl, "openrouter.ai")) {
     headers["HTTP-Referer"] = "https://antigravity.google";
     headers["X-Title"] = "Antigravity Offload Worker";
   }
@@ -65,6 +93,9 @@ export async function callWorkerChat(
   let lastError;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw makeNonRetryableError("Request cancelled");
+    }
     const payloadObj = {
       model: cfg.model,
       messages: safeMessages,
@@ -76,6 +107,8 @@ export async function callWorkerChat(
     }
     const body = JSON.stringify(payloadObj);
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
     const start = Date.now();
     try {
@@ -103,13 +136,20 @@ export async function callWorkerChat(
 
         if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
           const delay = backoffDelayMs(attempt, res.headers?.get?.("retry-after"));
-          await new Promise((r) => setTimeout(r, delay));
+          await sleepAbortable(delay, signal);
           continue;
         }
-        throw new Error(`HTTP ${res.status} from ${url}: ${safeErrText}`);
+        throw makeNonRetryableError(`HTTP ${res.status} from ${url}: ${safeErrText}`);
       }
 
-      const data = await res.json();
+      const rawBody = await res.text();
+      let data;
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        const preview = redactSecrets(rawBody).text.slice(0, 220).replace(/\s+/g, " ");
+        throw makeNonRetryableError(`Worker returned non-JSON HTTP ${res.status} from ${url}: ${preview}`);
+      }
       const latencyMs = Date.now() - start;
       const choice = data?.choices?.[0];
       const rawContent = choice?.message?.content;
@@ -128,7 +168,7 @@ export async function callWorkerChat(
       }
 
       if (!content) {
-        throw new Error(
+        throw makeNonRetryableError(
           `Worker returned empty content (finish_reason=${finishReason}, max_tokens=${currentMaxTokens}, completion_tokens=${usage.completion_tokens ?? "?"}).`
         );
       }
@@ -145,17 +185,22 @@ export async function callWorkerChat(
         totalTokens: Number(usage.total_tokens || 0),
       };
     } catch (err) {
+      if (signal?.aborted) {
+        throw makeNonRetryableError("Request cancelled");
+      }
       lastError = err;
       const isRetryableNet =
-        err?.name === "AbortError" ||
-        /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|socket hang up/i.test(err?.message || "");
+        err?.retryable !== false &&
+        (err?.name === "AbortError" ||
+          /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|socket hang up/i.test(err?.message || ""));
       if (attempt < maxAttempts && isRetryableNet) {
-        await new Promise((r) => setTimeout(r, backoffDelayMs(attempt, null)));
+        await sleepAbortable(backoffDelayMs(attempt, null), signal);
         continue;
       }
       throw err;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
     }
   }
   throw lastError;

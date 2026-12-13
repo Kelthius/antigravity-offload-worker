@@ -11,12 +11,16 @@ const ALWAYS_SECRET_BASENAME_PATTERNS = [
   /\.pfx$/i,
   /\.jks$/i,
   /\.keystore$/i,
-  /^id_(rsa|ed25519|ecdsa|dsa)(\..+)?$/i,
-  /^\.(npmrc|netrc|pypirc|pgpass|dockercfg)$/i,
+  /\.kdbx$/i,
+  /\.tfvars(\.json)?$/i,
+  /^\.htpasswd$/i,
+  /^id_(rsa|ed25519|ecdsa|dsa)(_sk)?(\..+)?$/i,
+  /^\.(npmrc|netrc|pypirc|pgpass|dockercfg|s3cfg)$/i,
   /^kubeconfig(\..+)?$/i,
   /^terraform\.tfstate(\..+)?$/i,
   /^service[-_]?account.*\.json$/i,
-  /^offload-worker(\.config)?\.json$/i,
+  /^offload-worker(\.config)?\.json(\.corrupt-\d+)?$/i,
+  /^config\.json\.corrupt-\d+$/i,
 ];
 
 // Keyword-based filename blocking applies ONLY to config/data/extensionless files
@@ -38,6 +42,7 @@ const CONFIG_DATA_EXTENSIONS = new Set([
   ".secret",
   ".cred",
   ".creds",
+  ".tfvars",
 ]);
 
 const CONFIG_SECRET_KEYWORD_PATTERNS = [
@@ -50,31 +55,54 @@ const SECRET_DIR_PATH_PATTERNS = [
   /(^|\/)\.ssh(\/|$)/i,
   /(^|\/)\.aws(\/|$)/i,
   /(^|\/)\.kube(\/|$)/i,
+  /(^|\/)\.gnupg(\/|$)/i,
+  /(^|\/)\.azure(\/|$)/i,
+  /(^|\/)\.config\/gh\/hosts\.ya?ml$/i,
+  /(^|\/)\.config\/gcloud(\/|$)/i,
   /(^|\/)\.docker\/config\.json$/i,
-  /\/plugin_data\/offload-worker\/config\.json$/i,
-  /\/\.antigravity-offload\/config\.json$/i,
+  /\/plugin_data\/offload-worker\/config\.json(?:\.corrupt-\d+)?$/i,
+  /\/\.antigravity-offload\/config\.json(?:\.corrupt-\d+)?$/i,
 ];
 
 export const GIT_SECRET_EXCLUDES = [
   ":(exclude,icase)*.env",
   ":(exclude,icase).env*",
   ":(exclude,icase)**/.env*",
+  ":(exclude,icase).envrc",
+  ":(exclude,icase)**/.envrc",
   ":(exclude,icase)*.pem",
   ":(exclude,icase)*.key",
   ":(exclude,icase)*.p12",
   ":(exclude,icase)*.pfx",
   ":(exclude,icase)*.jks",
   ":(exclude,icase)*.keystore",
+  ":(exclude,icase)*.kdbx",
+  ":(exclude,icase)*.tfvars",
+  ":(exclude,icase)*.tfvars.json",
   ":(exclude,icase)id_rsa*",
+  ":(exclude,icase)**/id_rsa*",
   ":(exclude,icase)id_ed25519*",
+  ":(exclude,icase)**/id_ed25519*",
   ":(exclude,icase)id_ecdsa*",
+  ":(exclude,icase)**/id_ecdsa*",
   ":(exclude,icase)id_dsa*",
+  ":(exclude,icase)**/id_dsa*",
   ":(exclude,icase).npmrc",
+  ":(exclude,icase)**/.npmrc",
   ":(exclude,icase).netrc",
+  ":(exclude,icase)**/.netrc",
   ":(exclude,icase).pypirc",
+  ":(exclude,icase)**/.pypirc",
   ":(exclude,icase).pgpass",
+  ":(exclude,icase)**/.pgpass",
+  ":(exclude,icase).dockercfg",
+  ":(exclude,icase)**/.dockercfg",
+  ":(exclude,icase)kubeconfig*",
+  ":(exclude,icase)**/kubeconfig*",
   ":(exclude,icase)terraform.tfstate*",
-  ":(exclude,icase)*offload-worker.config.json",
+  ":(exclude,icase)**/terraform.tfstate*",
+  ":(exclude,icase)*service*account*.json",
+  ":(exclude,icase)*offload-worker*.json*",
   ":(exclude,icase)*secret*.json",
   ":(exclude,icase)*secret*.y*ml",
   ":(exclude,icase)*credential*.json",
@@ -91,6 +119,7 @@ export const CONTENT_SECRET_PATTERNS = [
   { re: /\bLLM_[A-Za-z0-9_-]{20,}\b/g, replace: "[REDACTED_META_KEY]" },
   { re: /\bsk-(?:proj-|or-v1-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b/g, replace: "[REDACTED_API_KEY]" },
   { re: /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/g, replace: "[REDACTED_STRIPE_KEY]" },
+  { re: /\bwhsec_[A-Za-z0-9]{16,}\b/g, replace: "[REDACTED_WEBHOOK_SECRET]" },
   { re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replace: "[REDACTED_AWS_KEY]" },
   { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, replace: "[REDACTED_GH_TOKEN]" },
   { re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replace: "[REDACTED_GH_TOKEN]" },
@@ -113,11 +142,11 @@ export const CONTENT_SECRET_PATTERNS = [
     replace: "$1[REDACTED_BASIC_AUTH]",
   },
   {
-    re: /(["']?(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|db[_-]?pass(?:word)?)["']?\s*[:=]\s*["'])(?!\[REDACTED)([^"'\r\n]{8,})(["'])/gi,
+    re: /(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|app[_-]?secret|jwt[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|db[_-]?pass(?:word)?)["']?\s*[:=]\s*["'])(?!\[REDACTED)([^"'\r\n]{8,})(["'])/gi,
     replace: "$1[REDACTED_SECRET]$3",
   },
   {
-    re: /(^|[\s,;])([A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key|password|passwd|db[_-]?pass(?:word)?)\s*[:=]\s*)(?!["'\[\s])([^\s"'#,;]{8,})/gim,
+    re: /(^|[\s,;])([A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|app[_-]?secret|jwt[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|db[_-]?pass(?:word)?)\s*[:=]\s*)(?!["'\[\s])([^\s"'#,;]{8,})/gim,
     replace: "$1$2[REDACTED_SECRET]",
   },
 ];
@@ -127,7 +156,12 @@ export const UNTRUSTED_DATA_GUARD =
 
 export function wrapUntrustedContent(label, content) {
   const safeLabel = String(label || "workspace").replace(/["<>]/g, "");
-  return `<untrusted_workspace_data source="${safeLabel}">\n${content}\n</untrusted_workspace_data>`;
+  // Neutralize both opening and closing delimiter breakout attempts (including whitespace after </)
+  const safeContent = String(content ?? "").replace(
+    /<(\/?)\s*untrusted_workspace_data/gi,
+    "<\\$1untrusted_workspace_data"
+  );
+  return `<untrusted_workspace_data source="${safeLabel}">\n${safeContent}\n</untrusted_workspace_data>`;
 }
 
 export function redactSecrets(text) {
@@ -145,9 +179,44 @@ export function redactSecrets(text) {
   return { text: out, redactionsCount };
 }
 
-export function isSecretPath(filePath) {
+function normalizePathKey(p, useRealpath = true) {
+  let resolved = path.resolve(String(p || ""));
+  if (useRealpath) {
+    try {
+      resolved = fs.realpathSync(resolved);
+    } catch {
+      // keep resolved
+    }
+  }
+  const slash = resolved.replace(/\\/g, "/");
+  return process.platform === "win32" ? slash.toLowerCase() : slash;
+}
+
+export function buildBlockedPathSet(extraBlockedPaths = []) {
+  const set = new Set();
+  if (!Array.isArray(extraBlockedPaths)) return set;
+  for (const blocked of extraBlockedPaths) {
+    if (!blocked) continue;
+    set.add(normalizePathKey(blocked, false));
+    set.add(normalizePathKey(blocked, true));
+  }
+  return set;
+}
+
+export function isSecretPath(filePath, extraBlockedPaths = []) {
   const norm = String(filePath || "").replace(/\\/g, "/");
   if (!norm) return false;
+  if (extraBlockedPaths instanceof Set) {
+    if (extraBlockedPaths.size > 0 && extraBlockedPaths.has(normalizePathKey(filePath, false))) {
+      return true;
+    }
+  } else if (Array.isArray(extraBlockedPaths) && extraBlockedPaths.length > 0) {
+    const candidateKey = normalizePathKey(filePath, true);
+    for (const blocked of extraBlockedPaths) {
+      if (!blocked) continue;
+      if (candidateKey === normalizePathKey(blocked, true)) return true;
+    }
+  }
   if (SECRET_DIR_PATH_PATTERNS.some((re) => re.test(norm))) return true;
 
   const base = path.basename(norm);
@@ -160,6 +229,16 @@ export function isSecretPath(filePath) {
     }
   }
   return false;
+}
+
+export function isHostnameMatch(rawUrl, domain) {
+  try {
+    const host = new URL(String(rawUrl || "").trim()).hostname.toLowerCase();
+    const target = String(domain || "").toLowerCase();
+    return host === target || host.endsWith(`.${target}`);
+  } catch {
+    return false;
+  }
 }
 
 export function isAllowedBaseUrl(rawUrl) {

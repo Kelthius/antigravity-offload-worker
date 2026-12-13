@@ -11,7 +11,7 @@ import {
   wrapUntrustedContent,
 } from "./security.mjs";
 import {
-  collectFiles,
+  collectFilesAsync,
   detectProjectName,
   estimateTokens,
   formatNumberedFiles,
@@ -170,50 +170,50 @@ async function executeOffloadTool({
 }
 
 /**
- * Single-pass line-aligned head+tail truncation so large logs never suffer double-truncation
- * or split multi-byte UTF-8 sequences mid-character.
+ * Single-pass line-aligned head+tail truncation strictly bounded to `maxChars`
+ * so huge logs never exceed `cfg.maxInputBytes` or suffer double-truncation.
  */
-function readLogBounded(realPath, maxChars) {
-  const stat = fs.statSync(realPath);
-  const maxReadBytes = Math.min(2 * 1024 * 1024, Math.max(maxChars * 2, 256_000));
-  let rawText = "";
-  let fileTruncated = false;
+async function readLogBounded(realPath, maxChars) {
+  const stat = await fs.promises.stat(realPath);
+  const fullReadThreshold = Math.min(2 * 1024 * 1024, Math.max(maxChars * 2, 256_000));
 
-  if (stat.size > maxReadBytes) {
-    fileTruncated = true;
-    const headBytes = Math.floor(maxReadBytes * 0.3);
-    const tailBytes = Math.floor(maxReadBytes * 0.65);
-    const fd = fs.openSync(realPath, "r");
+  if (stat.size > fullReadThreshold) {
+    // Strictly bound head+tail read budget to `maxChars` (reserving room for the truncation banner)
+    const budget = Math.max(2048, maxChars - 160);
+    const headBytes = Math.floor(budget * 0.25);
+    const tailBytes = Math.max(1024, budget - headBytes);
+    const fh = await fs.promises.open(realPath, "r");
     try {
       const headBuf = Buffer.alloc(headBytes);
       const tailBuf = Buffer.alloc(tailBytes);
-      fs.readSync(fd, headBuf, 0, headBytes, 0);
-      fs.readSync(fd, tailBuf, 0, tailBytes, Math.max(0, stat.size - tailBytes));
-      if (headBuf.includes(0) || tailBuf.includes(0)) {
+      const { bytesRead: headRead } = await fh.read(headBuf, 0, headBytes, 0);
+      const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailBytes, Math.max(0, stat.size - tailBytes));
+      const headSlice = headBuf.subarray(0, headRead);
+      const tailSlice = tailBuf.subarray(0, tailRead);
+      if (headSlice.includes(0) || tailSlice.includes(0)) {
         throw new Error(`Refused binary log file (NUL bytes detected): ${realPath}`);
       }
       // Trim partial boundary lines so multi-byte UTF-8 sequences at raw byte offsets are discarded cleanly
-      const headStr = headBuf.toString("utf8");
-      const tailStr = tailBuf.toString("utf8");
+      const headStr = headSlice.toString("utf8");
+      const tailStr = tailSlice.toString("utf8");
       const headClean = headStr.includes("\n") ? headStr.slice(0, headStr.lastIndexOf("\n")) : headStr;
       const tailClean = tailStr.includes("\n") ? tailStr.slice(tailStr.indexOf("\n") + 1) : tailStr;
-      const skippedBytes = Math.max(0, stat.size - headBytes - tailBytes);
+      const skippedBytes = Math.max(0, stat.size - headRead - tailRead);
       return {
         text: `${headClean}\n\n... [TRUNCATED ~${skippedBytes.toLocaleString()} bytes from ${stat.size.toLocaleString()}-byte log] ...\n\n${tailClean}`,
         rawBytes: stat.size,
         wasTruncated: true,
       };
     } finally {
-      fs.closeSync(fd);
+      await fh.close();
     }
   }
 
-  const buf = fs.readFileSync(realPath);
+  const buf = await fs.promises.readFile(realPath);
   if (buf.includes(0)) {
     throw new Error(`Refused binary log file (NUL bytes detected): ${realPath}`);
   }
-  rawText = buf.toString("utf8");
-  return truncateTextHeadTail(rawText, maxChars, buf.length, fileTruncated);
+  return truncateTextHeadTail(buf.toString("utf8"), maxChars, buf.length, false);
 }
 
 function truncateTextHeadTail(text, maxChars, rawBytes = Buffer.byteLength(text, "utf8"), alreadyTruncated = false) {
@@ -236,7 +236,7 @@ function truncateTextHeadTail(text, maxChars, rawBytes = Buffer.byteLength(text,
   };
 }
 
-export async function runOffloadRead(args, { dataDir, configPath } = {}) {
+export async function runOffloadRead(args, { dataDir, configPath, signal } = {}) {
   const cfg = loadConfig(configPath, dataDir);
   const {
     paths,
@@ -256,11 +256,13 @@ export async function runOffloadRead(args, { dataDir, configPath } = {}) {
 
   const project = detectProjectName(cwd);
   const sessionId = resolveCallSessionId(dataDir, session_id);
-  const collected = collectFiles(paths, {
+  const collected = await collectFilesAsync(paths, {
     cwd,
     maxFiles: max_files,
     maxBytes: max_bytes,
     allowedRoots: cfg.allowedRoots,
+    extraBlockedPaths: [cfg.configPath],
+    signal,
   });
   if (collected.files.length === 0) {
     return `No readable non-secret text files matched. Skipped: ${JSON.stringify(collected.skipped.slice(0, 10))}`;
@@ -301,12 +303,12 @@ export async function runOffloadRead(args, { dataDir, configPath } = {}) {
             content: `Question:\n${question}\n\n${wrapUntrustedContent("files", corpus)}`,
           },
         ],
-        { toolName: "offload_read" }
+        { toolName: "offload_read", signal }
       ),
   });
 }
 
-export async function runOffloadLog(args, { dataDir, configPath } = {}) {
+export async function runOffloadLog(args, { dataDir, configPath, signal } = {}) {
   const cfg = loadConfig(configPath, dataDir);
   const {
     log_path,
@@ -326,20 +328,20 @@ export async function runOffloadLog(args, { dataDir, configPath } = {}) {
     const resolved = path.isAbsolute(log_path) ? log_path : path.resolve(cwd, log_path);
     let realPath = resolved;
     try {
-      realPath = fs.realpathSync(resolved);
+      realPath = await fs.promises.realpath(resolved);
     } catch {
       // readLogBounded reports ENOENT
     }
     if (!isWithinAllowedRoots(realPath, cfg.allowedRoots)) {
       throw new Error(`Path outside allowedRoots: ${resolved}`);
     }
-    if (isSecretPath(resolved) || isSecretPath(realPath)) {
+    if (isSecretPath(resolved, [cfg.configPath]) || isSecretPath(realPath, [cfg.configPath])) {
       throw new Error(`Blocked secret-like file: ${resolved}`);
     }
     if (isBinaryPath(resolved) || isBinaryPath(realPath)) {
       throw new Error(`Refused binary log file: ${resolved}`);
     }
-    prepared = readLogBounded(realPath, maxChars);
+    prepared = await readLogBounded(realPath, maxChars);
     sourceLabel = resolved;
   } else if (typeof log_text === "string" && log_text.length > 0) {
     prepared = truncateTextHeadTail(log_text, maxChars);
@@ -375,12 +377,12 @@ export async function runOffloadLog(args, { dataDir, configPath } = {}) {
             content: `Source: ${sourceLabel}${prepared.wasTruncated ? " (head+tail truncated)" : ""}\nQuestion: ${question}\n\n${wrapUntrustedContent("log", prepared.text)}`,
           },
         ],
-        { toolName: "offload_log" }
+        { toolName: "offload_log", signal }
       ),
   });
 }
 
-export async function runOffloadReview(args, { dataDir, configPath } = {}) {
+export async function runOffloadReview(args, { dataDir, configPath, signal } = {}) {
   const cfg = loadConfig(configPath, dataDir);
   const {
     cwd = process.cwd(),
@@ -399,11 +401,13 @@ export async function runOffloadReview(args, { dataDir, configPath } = {}) {
 
   if (Array.isArray(paths) && paths.length > 0) {
     sourceMode = "files";
-    const collected = collectFiles(paths, {
+    const collected = await collectFilesAsync(paths, {
       cwd,
       maxFiles: 30,
       maxBytes: Math.min(500_000, cfg.maxInputBytes),
       allowedRoots: cfg.allowedRoots,
+      extraBlockedPaths: [cfg.configPath],
+      signal,
     });
     if (collected.files.length === 0) {
       return "No readable non-secret files matched for review.";
@@ -415,7 +419,7 @@ export async function runOffloadReview(args, { dataDir, configPath } = {}) {
     if (!isWithinAllowedRoots(resolvedCwd, cfg.allowedRoots)) {
       throw new Error(`Repository cwd outside allowedRoots: ${resolvedCwd}`);
     }
-    const gitArgs = ["diff", "--unified=5", "--no-ext-diff"];
+    const gitArgs = ["diff", "--unified=5", "--no-ext-diff", "--no-textconv"];
     if (diff_range) {
       const trimmed = String(diff_range).trim();
       if (trimmed === "--staged" || trimmed === "--cached") {
@@ -439,6 +443,7 @@ export async function runOffloadReview(args, { dataDir, configPath } = {}) {
         cwd: resolvedCwd,
         encoding: "utf8",
         maxBuffer: 8 * 1024 * 1024,
+        signal,
       });
       payload = stdout;
     } catch (err) {
@@ -492,12 +497,12 @@ export async function runOffloadReview(args, { dataDir, configPath } = {}) {
             content: `Review mode: ${sourceMode}\n\n${wrapUntrustedContent(sourceMode, payload)}`,
           },
         ],
-        { toolName: "offload_review" }
+        { toolName: "offload_review", signal }
       ),
   });
 }
 
-export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
+export async function runOffloadBatch(args, { dataDir, configPath, signal } = {}) {
   const cfg = loadConfig(configPath, dataDir);
   const {
     paths,
@@ -517,11 +522,13 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
 
   const project = detectProjectName(cwd);
   const sessionId = resolveCallSessionId(dataDir, session_id);
-  const collected = collectFiles(paths, {
+  const collected = await collectFilesAsync(paths, {
     cwd,
     maxFiles: max_files,
     maxBytes: Math.max(cfg.maxInputBytes * 2, 1_500_000),
     allowedRoots: cfg.allowedRoots,
+    extraBlockedPaths: [cfg.configPath],
+    signal,
   });
   if (collected.files.length === 0) {
     return "No readable non-secret files matched for batch run.";
@@ -550,11 +557,13 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
       let totalCompletionTok = 0;
       let totalRedactions = 0;
       let failedCount = 0;
+      let executedCalls = 0;
       let firstError = "";
       let modelReturned = cfg.model;
 
       async function workerLoop() {
         while (true) {
+          if (signal?.aborted) break;
           const idx = nextIdx++;
           if (idx >= collected.files.length) break;
           const f = collected.files[idx];
@@ -562,6 +571,7 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
           if (formatted.length > perFileCharCap) {
             formatted = truncateTextHeadTail(formatted, perFileCharCap).text;
           }
+          executedCalls += 1;
           try {
             const res = await callWorkerChat(
               cfg,
@@ -578,7 +588,7 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
                   content: `Instruction:\n${instruction}\n\n${wrapUntrustedContent(f.displayPath, formatted)}`,
                 },
               ],
-              { maxTokens: 8192, toolName: "offload_batch" }
+              { maxTokens: 8192, toolName: "offload_batch", signal }
             );
             totalPromptTok += res.promptTokens || estimateTokens(formatted);
             totalCompletionTok += res.completionTokens || estimateTokens(res.content);
@@ -595,17 +605,21 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
 
       await Promise.all(Array.from({ length: Math.min(limit, collected.files.length) }, () => workerLoop()));
 
+      if (signal?.aborted) {
+        throw new Error("Batch request cancelled");
+      }
+
       const status =
         failedCount === collected.files.length ? "error" : failedCount > 0 ? "partial" : "ok";
 
       return {
-        content: results.join("\n\n"),
+        content: results.filter(Boolean).join("\n\n"),
         modelReturned,
         latencyMs: Date.now() - startAll,
         promptTokens: totalPromptTok,
         completionTokens: totalCompletionTok,
         redactionsCount: totalRedactions,
-        apiCalls: collected.files.length,
+        apiCalls: Math.max(1, executedCalls),
         failedCount,
         status,
         errorMessage: failedCount > 0 ? `${failedCount}/${collected.files.length} files failed: ${firstError}` : undefined,
@@ -614,7 +628,7 @@ export async function runOffloadBatch(args, { dataDir, configPath } = {}) {
   });
 }
 
-export async function runOffloadDraft(args, { dataDir, configPath } = {}) {
+export async function runOffloadDraft(args, { dataDir, configPath, signal } = {}) {
   const cfg = loadConfig(configPath, dataDir);
   const {
     paths,
@@ -635,11 +649,13 @@ export async function runOffloadDraft(args, { dataDir, configPath } = {}) {
 
   const project = detectProjectName(cwd);
   const sessionId = resolveCallSessionId(dataDir, session_id);
-  const collected = collectFiles(paths, {
+  const collected = await collectFilesAsync(paths, {
     cwd,
     maxFiles: max_files,
     maxBytes: max_bytes,
     allowedRoots: cfg.allowedRoots,
+    extraBlockedPaths: [cfg.configPath],
+    signal,
   });
   if (collected.files.length === 0) {
     return `No readable non-secret files matched. Skipped: ${JSON.stringify(collected.skipped.slice(0, 10))}`;
@@ -686,34 +702,30 @@ export async function runOffloadDraft(args, { dataDir, configPath } = {}) {
             content: `Specification:\n${spec}\n\n${wrapUntrustedContent("reference_files", corpus)}`,
           },
         ],
-        { toolName: "offload_draft" }
+        { toolName: "offload_draft", signal }
       ),
   });
 }
 
 export function runOffloadStats(args, { dataDir, configPath } = {}) {
   const cfg = loadConfig(configPath, dataDir);
-  const stats = readStats(dataDir, Number(args?.last_n) || 20, cfg.activePreset);
+  const stats = readStats(dataDir, Number(args?.last_n) || 20);
   const lines = [
     `## Offload Worker Telemetry`,
     `- **Active preset / model:** \`${cfg.activePreset}\` -> \`${cfg.model}\` (\`${cfg.baseUrl}\`, effort: \`${cfg.reasoningEffort || "default"}\`, maxInputBytes: \`${cfg.maxInputBytes.toLocaleString()}\`)`,
-    `- **Config path:** \`${cfg.configPath}\` (API key: ${cfg.apiKeyConfigured ? "ready" : "MISSING"})`,
+    `- **Config path:** \`${cfg.configPath}\` (API key: ${cfg.apiKeyConfigured ? "ready" : "MISSING"}, allowedRoots: ${cfg.allowedRoots.length ? cfg.allowedRoots.join(", ") : "unrestricted"})`,
     `- **Metrics log:** \`${stats.metricsPath}\``,
     `- **Total calls:** ${stats.totalCalls} (${stats.totalApiCalls} worker API reqs)${stats.errorCount ? ` (${stats.errorCount} errors/partial)` : ""}`,
   ];
   if (stats.totalCalls > 0) {
-    const costLine =
-      stats.postPromoEstimateUsd !== null
-        ? `- **Estimated worker API cost:** $${stats.estimatedCostUsd.toFixed(6)} (Meta post-promo est. $${Number(stats.postPromoEstimateUsd).toFixed(4)})`
-        : `- **Estimated worker API cost:** $${stats.estimatedCostUsd.toFixed(6)}`;
     lines.push(
       `- **Models verified in API responses:** ${JSON.stringify(stats.models)}`,
       `- **Calls by tool:** ${JSON.stringify(stats.tools)}`,
       `- **Tokens offloaded -> returned:** ${stats.totalRawTokensOffloaded.toLocaleString()} -> ${stats.totalReturnedTokens.toLocaleString()} (**${stats.netCompressionPct}%** kept out of Antigravity)`,
       `- **Avg latency:** ${(stats.avgLatencyMs / 1000).toFixed(2)}s`,
-      `- **Citation verification:** ${stats.citationsVerified}/${stats.citationsTotal} (${stats.citationAccuracyPct}%)`,
+      `- **File:line ref checks:** ${stats.citationsVerified}/${stats.citationsTotal} (${stats.citationAccuracyPct}%)`,
       `- **Inline secrets redacted:** ${stats.redactionsTotal || 0}`,
-      costLine
+      `- **Estimated worker API cost:** $${stats.estimatedCostUsd.toFixed(6)}`
     );
   }
   return lines.join("\n");
